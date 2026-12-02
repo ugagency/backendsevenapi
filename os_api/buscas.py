@@ -26,14 +26,6 @@ SISTEMA_BUSCA = (
     "por que ela serve (ex.: distribuidor autorizado da marca em MG). Nao invente nada: telefone, e-mail ou cidade que "
     "voce nao viu numa pagina ficam vazios. Se nao encontrar nenhuma empresa, devolva a lista vazia.")
 
-SISTEMA_CONFERENCIA = (
-    "Voce ajuda a identificar pecas industriais. Recebe a descricao de um item novo e uma lista numerada de produtos ja "
-    "cadastrados. Diga se o item novo e a MESMA peca de algum produto da lista (mesmo fabricante e mesma referencia, ou "
-    "descricao tecnica equivalente). Pecas parecidas mas de medida, modelo ou fabricante diferente NAO sao a mesma. "
-    "Responda somente com JSON: "
-    '{"produto_id": <id da lista ou null>, "confianca": "alta|media|baixa", "motivo": "uma ou duas frases"}. '
-    "Na duvida, produto_id null.")
-
 VALIDA_TEMPO = timedelta(minutes=10)
 
 
@@ -45,11 +37,6 @@ def _norm(s: str) -> str:
 def _url(x) -> Optional[str]:
     x = (x or "").strip()
     return x if re.match(r"^https?://", x, re.I) else None
-
-
-def _palavras(nome: str):
-    ignorar = {"DE", "DA", "DO", "PARA", "COM", "E", "EM", "TIPO", "MODELO", "REF", "UN", "PC"}
-    return [w for w in _norm(nome).split() if len(w) >= 3 and w not in ignorar][:5]
 
 
 class Descarte(BaseModel):
@@ -153,59 +140,16 @@ def rotas_buscas() -> APIRouter:
 
     @r.post("/conferencia/{pid}/sugestao-ia")
     def sugestao_ia(pid: int, u: UsuarioOS = Depends(exigir("identificacao.resolver"))):
+        from .identificacao_ia import sugerir
         with db.conexao() as conn:
-            p = um(conn, """select p.id, p.nome, p.descricao, p.fabricante, p.referencia,
-                            (select array_agg(codigo order by codigo) from produto_codigos pc where pc.produto_id = p.id) codigos
-                            from produtos p where p.id = %s and p.juntado_em is null""", (pid,))
+            p = um(conn, "select id, nome, descricao, fabricante, referencia, ia_extracao from produtos where id = %s and juntado_em is null", (pid,))
             if not p:
                 raise HTTPException(status_code=404, detail="Produto nao encontrado.")
-            palavras = _palavras(p["nome"]) or _palavras(p["descricao"] or "")
-            conds, par = [], []
-            for w in palavras:
-                conds.append("upper(q.nome) like %s"); par.append(f"%{w}%")
-            if p["fabricante"]:
-                conds.append("upper(q.fabricante) = upper(%s)"); par.append(p["fabricante"])
-            if p["referencia"]:
-                conds.append("upper(q.referencia) = upper(%s)"); par.append(p["referencia"])
-            if not conds:
-                return {"sugestao": None, "motivo": "A descricao deste item nao tem palavras suficientes para comparar."}
-            soma = " + ".join(f"(case when {c} then 1 else 0 end)" for c in conds)
-            cand = lista(conn, f"""select q.id, q.nome, q.fabricante, q.referencia, left(q.descricao, 400) descricao,
-                    (select array_agg(codigo order by codigo) from produto_codigos pc where pc.produto_id = q.id) codigos,
-                    ({soma}) pontos
-                    from produtos q where q.id <> %s and q.juntado_em is null and q.nivel <> 'nao_identificavel'
-                      and ({' or '.join(conds)})
-                    order by pontos desc, (q.nivel = 'certeza') desc, q.id limit 15""", par + [pid] + par)
-        if not cand:
-            return {"sugestao": None, "motivo": "Nenhum produto cadastrado parecido com este para comparar."}
-        txt = [f"ITEM NOVO: {p['nome']}", f"Fabricante: {p['fabricante'] or '-'} | Referencia: {p['referencia'] or '-'}",
-               f"Descricao: {(p['descricao'] or '-')[:700]}", "", "PRODUTOS CADASTRADOS:"]
-        for c in cand:
-            txt.append(f"id {c['id']}: {c['nome']} | fabricante {c['fabricante'] or '-'} | referencia {c['referencia'] or '-'} | "
-                       f"{(c['descricao'] or '')[:300]}")
-        try:
-            resp = ia.chamar(SISTEMA_CONFERENCIA, "\n".join(txt))
-        except ia.IAIndisponivel as e:
-            raise HTTPException(status_code=503, detail=str(e))
-        d = ia.extrair_json(resp["texto"]) or {}
-        ids = {c["id"]: c for c in cand}
-        try:
-            escolhido = int(d.get("produto_id")) if d.get("produto_id") not in (None, "", "null") else None
-        except (TypeError, ValueError):
-            escolhido = None
-        if escolhido not in ids:
-            escolhido = None
-        confianca = d.get("confianca") if d.get("confianca") in ("alta", "media", "baixa") else "baixa"
-        motivo = str(d.get("motivo") or "").strip()[:400] or None
-        with db.conexao() as conn:
-            conn.execute("""insert into sugestoes_ia_produto (produto_id, candidato_id, confianca, motivo, candidatos, pedida_por)
-                            values (%s, %s, %s, %s, %s, %s)""", (pid, escolhido, confianca, motivo, len(cand), u.id))
-        if not escolhido:
-            return {"sugestao": None, "motivo": motivo or "A IA nao encontrou um produto cadastrado que seja a mesma peca.",
-                    "comparados": len(cand)}
-        c = ids[escolhido]
-        return {"sugestao": {k: c[k] for k in ("id", "nome", "fabricante", "referencia", "codigos")},
-                "confianca": confianca, "motivo": motivo, "comparados": len(cand)}
+            termos = (p.get("ia_extracao") or {}).get("termos_busca") or []
+            try:
+                return sugerir(conn, p, termos, origem="botao", por=u.id)
+            except ia.IAIndisponivel as e:
+                raise HTTPException(status_code=503, detail=str(e))
 
     return r
 

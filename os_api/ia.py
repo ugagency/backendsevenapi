@@ -21,7 +21,7 @@ def configurada() -> bool:
     return bool(os.getenv("OS_OPENROUTER_KEY"))
 
 
-def chamar(sistema: str, usuario: str, web: bool = False, max_resultados: int = 8) -> dict:
+def chamar(sistema: str, usuario: str, web: bool = False, max_resultados: int = 8, timeout: Optional[float] = None) -> dict:
     """Devolve {"texto": str, "fontes": [{"url", "titulo"}]}. Levanta IAIndisponivel em qualquer falha."""
     chave = os.getenv("OS_OPENROUTER_KEY")
     if not chave:
@@ -32,7 +32,7 @@ def chamar(sistema: str, usuario: str, web: bool = False, max_resultados: int = 
     if web:
         corpo["plugins"] = [{"id": "web", "max_results": max_resultados}]
     try:
-        resp = httpx.post(URL, json=corpo, timeout=float(os.getenv("OS_IA_TIMEOUT", "50")),
+        resp = httpx.post(URL, json=corpo, timeout=timeout or float(os.getenv("OS_IA_TIMEOUT", "50")),
                           headers={"Authorization": f"Bearer {chave}", "X-Title": "Seven OS"})
         resp.raise_for_status()
         msg = resp.json()["choices"][0]["message"]

@@ -16,7 +16,7 @@ SQL_PRODUTO = """select p.id, p.nome, p.descricao, p.fabricante, p.referencia, p
 
 
 class Decisao(BaseModel):
-    acao: str  # associar | novo_produto | nao_identificavel
+    acao: str  # associar | novo_produto | nao_identificavel | voltar_conferencia
     destino_id: Optional[int] = None
     nome: Optional[str] = None
     fabricante: Optional[str] = None
@@ -57,7 +57,13 @@ def rotas_produtos() -> APIRouter:
             total = um(conn, "select count(*) n " + base, par)["n"]
             rows = lista(conn, """select p.id, p.nome, p.descricao, p.fabricante, p.prefixo, a.abertos, a.proximo_prazo, a.item_id,
                 (select array_agg(codigo order by codigo) from produto_codigos pc where pc.produto_id = p.id) codigos,
-                (select count(*) from itens i where i.produto_id = p.id) ocorrencias """ + base +
+                (select count(*) from itens i where i.produto_id = p.id) ocorrencias,
+                p.ia_extracao->>'tipo' ia_tipo, p.ia_extracao->>'especificacao' ia_especificacao,
+                (select jsonb_build_object('id', q.id, 'nome', q.nome, 'fabricante', q.fabricante, 'referencia', q.referencia,
+                        'codigos', (select array_agg(codigo order by codigo) from produto_codigos pc where pc.produto_id = q.id),
+                        'confianca', s.confianca, 'motivo', s.motivo, 'em', s.pedida_em)
+                   from sugestoes_ia_produto s join produtos q on q.id = s.candidato_id and q.juntado_em is null
+                   where s.produto_id = p.id order by s.pedida_em desc limit 1) sugestao_ia """ + base +
                          " order by a.proximo_prazo asc nulls last, p.id limit 30 offset %s", par + [(pagina - 1) * 30])
         return {"total": total, "pagina": pagina, "produtos": rows}
 
@@ -83,6 +89,10 @@ def rotas_produtos() -> APIRouter:
                                                    (body.referencia or "").strip(), produto_id))
                 conn.execute("select atualizar_abas(%s)", ([produto_id],))
                 depois = {"acao": "novo_produto", "nivel": "certeza"}
+            elif body.acao == "voltar_conferencia":  # identificacao da IA recusada: volta para uma pessoa decidir
+                conn.execute("update produtos set nivel = 'conferir', metodo = 'pessoa' where id = %s", (produto_id,))
+                conn.execute("select atualizar_abas(%s)", ([produto_id],))
+                depois = {"acao": "voltar_conferencia", "nivel": "conferir"}
             elif body.acao == "nao_identificavel":
                 conn.execute("update produtos set nivel = 'nao_identificavel', metodo = 'pessoa' where id = %s", (produto_id,))
                 conn.execute("select atualizar_abas(%s)", ([produto_id],))

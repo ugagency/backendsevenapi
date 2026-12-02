@@ -173,7 +173,7 @@ def test_sugestao_da_ia_na_conferencia(como, evento, monkeypatch):
                             (alvo[1] + " NOVO",)).fetchone()[0]
     enviado = {}
 
-    def falso(sistema, usuario, web=False, max_resultados=8):
+    def falso(sistema, usuario, web=False, max_resultados=8, timeout=None):
         enviado["u"] = usuario
         return {"texto": f'{{"produto_id": {alvo[0]}, "confianca": "alta", "motivo": "Mesmo fabricante e referencia."}}', "fontes": []}
     monkeypatch.setattr(buscas.ia, "chamar", falso)
@@ -184,3 +184,62 @@ def test_sugestao_da_ia_na_conferencia(como, evento, monkeypatch):
     monkeypatch.setattr(buscas.ia, "chamar", lambda *a, **k: {"texto": '{"produto_id": 123456789}', "fontes": []})
     assert c.post(f"/os/conferencia/{novo}/sugestao-ia").json()["sugestao"] is None  # id fora da lista e ignorado
     assert como("suporte").post(f"/os/conferencia/{novo}/sugestao-ia").status_code == 403
+
+
+def test_validar_extracao_descarta_invencao():
+    from os_api.identificacao_ia import ref_chave, validar_extracao
+    texto = "ROLAMENTO RIGIDO ESFERAS 6205 2RS MARCA SKF"
+    ok = validar_extracao({"classe": "referencia", "fabricante": "SKF", "referencia": "6205-2RS", "especificacao": "25x52x15"}, texto)
+    assert ok["classe"] == "referencia" and ok["referencia"] == "6205-2RS"
+    inventado = validar_extracao({"classe": "referencia", "fabricante": "NSK", "referencia": "9999-ZZ", "especificacao": ""}, texto)
+    assert inventado["classe"] == "insuficiente" and inventado["fabricante"] is None and inventado["referencia"] is None
+    assert validar_extracao({"classe": "xyz"}, texto)["classe"] == "insuficiente"
+    assert ref_chave(" skf ", "6205-2RS") == "SKF|62052RS"
+
+
+def _novo_conferir(conn, nome, desc, assin):
+    return conn.execute("""insert into os_homolog.produtos (nome, descricao, nivel, metodo, assinatura)
+                           values (%s, %s, 'conferir', 'codigo', %s) returning id""", (nome, desc, assin)).fetchone()[0]
+
+
+@integ
+def test_ia_identifica_o_passivo_da_conferencia(como, evento, monkeypatch, app):
+    su = URL.replace("os_app@", "postgres@")
+    with psycopg.connect(su, autocommit=True) as conn:
+        conn.execute("update os_homolog.produtos set ia_processado_em = now() where nivel = 'conferir'")  # so os deste teste
+        com_ref = _novo_conferir(conn, "ROL ESF", "ROLAMENTO RIGIDO ESFERAS 6205 2RS MARCA SKF", "t-ia-1")
+        espec = _novo_conferir(conn, "PARAF SEXT", "PARAFUSO SEXTAVADO M12X50 ACO INOX A2 DIN 933", "t-ia-2")
+        vago = _novo_conferir(conn, "PECA REPOSICAO", "PECA DE REPOSICAO CONFORME AMOSTRA", "t-ia-3")
+        alvo = conn.execute("select id from os_homolog.produtos where id = %s", (evento["p1"],)).fetchone()[0]
+    respostas = {
+        "6205": '{"classe":"referencia","fabricante":"SKF","referencia":"6205 2RS","tipo":"rolamento","especificacao":"rigido de esferas","termos_busca":["ROLAMENTO"]}',
+        "M12X50": '{"classe":"especificacao","tipo":"parafuso sextavado","especificacao":"M12x50 inox A2 DIN 933","termos_busca":["PARAFUSO"]}',
+        "AMOSTRA": '{"classe":"insuficiente","tipo":"peca","termos_busca":["ROLAMENTO"]}',
+    }
+
+    def falso(sistema, usuario, web=False, max_resultados=8, timeout=None):
+        if "Recebe a descricao de um item novo" in sistema:
+            return {"texto": f'{{"produto_id": {alvo}, "confianca": "media", "motivo": "Parece o mesmo."}}', "fontes": []}
+        chave = next(k for k in respostas if k in usuario)
+        return {"texto": respostas[chave], "fontes": []}
+    monkeypatch.setattr(ia, "chamar", falso)
+    monkeypatch.setenv("OS_OPENROUTER_KEY", "x")
+    monkeypatch.setenv("OS_TAREFAS_TOKEN", "segredo")
+    assert app.post("/os/tarefas/ia", headers={"X-Tarefa-Token": "errado"}).status_code == 401
+    r = app.post("/os/tarefas/ia", headers={"X-Tarefa-Token": "segredo"}).json()
+    assert r["processados"] == 3 and r["referencia"] == 1 and r["especificacao"] == 1 and r["insuficiente"] == 1
+    assert app.post("/os/tarefas/ia", headers={"X-Tarefa-Token": "segredo"}).json()["processados"] == 0  # nada pendente
+    with psycopg.connect(su) as conn:
+        q = lambda i: conn.execute("select nivel, metodo, fabricante, referencia, ref_chave from os_homolog.produtos where id = %s", (i,)).fetchone()
+        assert q(com_ref) == ("provavel", "ia", "SKF", "6205 2RS", "SKF|62052RS")
+        assert q(espec)[:2] == ("provavel", "ia") and q(vago)[:2] == ("conferir", "codigo")
+        assert conn.execute("select candidato_id, origem from os_homolog.sugestoes_ia_produto where produto_id = %s", (vago,)).fetchone() == (alvo, "auto")
+    st = como("admin").get("/os/admin/ia/status").json()
+    assert st["identificados_pela_ia"] >= 2 and st["sugestoes_prontas"] >= 1 and st["pendentes"] == 0
+    assert como("suporte").get("/os/admin/ia/status").status_code == 403
+    c = como("admin")
+    assert c.post(f"/os/conferencia/{com_ref}", json={"acao": "voltar_conferencia"}).status_code == 200
+    with psycopg.connect(su) as conn:
+        assert conn.execute("select nivel, metodo from os_homolog.produtos where id = %s", (com_ref,)).fetchone() == ("conferir", "pessoa")
+    lista_conf = c.get("/os/conferencia").json()["produtos"]
+    assert all("sugestao_ia" in x for x in lista_conf)
