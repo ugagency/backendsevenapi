@@ -9,6 +9,8 @@ from . import db
 from .acesso import UsuarioOS, exigir
 from .auditoria import auditar
 from .comum import exigir_conta, lista, num, origem, pode, um
+from .datas import limite_retorno
+from . import ia
 
 
 class Fornecedor(BaseModel):
@@ -80,22 +82,70 @@ def texto_tem_preco(texto: str, precos_compra) -> Optional[str]:
     return None
 
 
-def rascunho_email(item, produto, codigos, fornecedor, remetente):
+def _linhas_item(item, produto, recuo="", desc_max=600):
     ref = f"{produto['fabricante'] or ''} {produto['referencia'] or ''}".strip()
     qtd = num(item["quantidade_total"])
     qtd_txt = (f"{qtd:g}" if qtd is not None else "a confirmar") + (f" {item['unidade']}" if item["unidade"] else "")
-    linhas = [f"Prezados{', ' + fornecedor['contato'] if fornecedor.get('contato') else ''},", "",
-              "Solicitamos cotacao para o item abaixo:", "", f"Item: {produto['nome']}"]
+    linhas = []
     if ref:
-        linhas.append(f"Fabricante / referencia: {ref}")
+        linhas.append(f"{recuo}Fabricante / referencia: {ref}")
     if produto.get("descricao"):
-        linhas.append(f"Descricao: {produto['descricao'][:600]}")
-    linhas += [f"Quantidade: {qtd_txt}", f"Local de entrega (UF): {item['uf'] or 'a confirmar'}", "",
-               "Por favor informar preco unitario, IPI, frete, prazo de entrega e validade da proposta."]
-    if item["prazo"]:
-        linhas.append(f"Precisamos do retorno ate {item['prazo'].strftime('%d/%m/%Y')}.")
+        linhas.append(f"{recuo}Descricao: {produto['descricao'][:desc_max]}")
+    linhas.append(f"{recuo}Quantidade: {qtd_txt}")
+    return linhas
+
+
+def rascunho_email(itens, fornecedor, remetente, hoje=None):
+    """itens = [(item, produto), ...] do mesmo evento. Um item mantem o texto de sempre; varios viram uma lista.
+    A data pedida e o dia util anterior ao termino do evento (o mais cedo entre os itens)."""
+    multi = len(itens) > 1
+    linhas = [f"Prezados{', ' + fornecedor['contato'] if fornecedor.get('contato') else ''},", "",
+              f"Solicitamos cotacao para {'os itens abaixo' if multi else 'o item abaixo'}:", ""]
+    ufs = {it["uf"] for it, _ in itens}
+    for n, (it, p) in enumerate(itens, 1):
+        if multi:
+            linhas.append(f"{n}. {p['nome']}")
+            linhas += _linhas_item(it, p, "   ", 300)
+            if len(ufs) > 1:
+                linhas.append(f"   Local de entrega (UF): {it['uf'] or 'a confirmar'}")
+            linhas.append("")
+        else:
+            linhas.append(f"Item: {p['nome']}")
+            linhas += _linhas_item(it, p)
+    if not multi or len(ufs) == 1:
+        if multi:
+            linhas.pop()
+        linhas.append(f"Local de entrega (UF): {next(iter(ufs)) or 'a confirmar'}")
+    linhas += ["", "Por favor informar preco unitario, IPI, frete, prazo de entrega e validade da proposta"
+               + (" de cada item." if multi else ".")]
+    prazos = [it["prazo"] for it, _ in itens if it["prazo"]]
+    if prazos:
+        limites = [x for x in (limite_retorno(pz, hoje) for pz in prazos) if x]
+        linhas.append(f"Precisamos do retorno ate {min(limites).strftime('%d/%m/%Y')}." if limites
+                      else "Precisamos do retorno o mais breve possivel.")
     linhas += ["", "Obrigado,", remetente]
-    return f"Cotacao: {produto['nome'][:80]}", "\n".join(linhas)
+    nome1 = itens[0][1]["nome"]
+    assunto = f"Cotacao: {len(itens)} itens ({nome1[:40]} e outros)" if multi else f"Cotacao: {nome1[:80]}"
+    return assunto, "\n".join(linhas)
+
+
+def registrar_solicitacao(conn, u, itens, f, assunto, texto):
+    """Bloqueia texto com preco e grava um registro por item (o pedido aparece na ficha de cada um)."""
+    pids = list({p["id"] for _, p in itens})
+    precos = [x["preco_compra"] for x in lista(conn, """
+        select cv.preco_compra from cotacao_valores cv join cotacoes c on c.id = cv.cotacao_id join itens i on i.id = c.item_id
+        where i.produto_id = any(%s) union all select preco_compra from historico_importado where produto_id = any(%s)""", (pids, pids))]
+    motivo = texto_tem_preco(assunto + "\n" + texto, precos)
+    if motivo:
+        raise HTTPException(status_code=400, detail=f"Envio bloqueado. {motivo} Retire o valor e tente de novo.")
+    sids = []
+    for it, _ in itens:
+        sid = conn.execute("insert into solicitacoes_cotacao (item_id, fornecedor_id, enviada_por, assunto, texto) values (%s, %s, %s, %s, %s) returning id",
+                           (it["id"], f["id"], u.id, assunto, texto)).fetchone()[0]
+        auditar(conn, origem=origem(u), entidade="solicitacao_cotacao", entidade_id=sid, acao="criar", user_id=u.id,
+                depois={"item_id": it["id"], "fornecedor_id": f["id"], "itens_no_email": len(itens)})
+        sids.append(sid)
+    return sids
 
 
 def rotas_fornecedores() -> APIRouter:
@@ -233,13 +283,15 @@ def rotas_fornecedores() -> APIRouter:
                   and not exists (select 1 from produto_fornecedores pf where pf.produto_id = %s and pf.fornecedor_id = f.id)
                   and not exists (select 1 from sugestoes_fornecedor s where s.produto_id = %s and s.fornecedor_id = f.id and s.situacao = 'descartada')
                 order by f.nome limit 20""", (p["fabricante"] or "", pid, pid)) if p["fabricante"] else []
+            from .buscas import sugestoes_web_abertas
+            web = sugestoes_web_abertas(conn, pid)
         for v in vinc:
             preco = v.pop("ultimo_preco")
             if pode(u, "preco_compra.ver"):
                 v["ultimo_preco"] = num(preco)
             else:
                 v.pop("ultimo_preco_em", None)
-        return {"vinculados": vinc, "sugestoes": sug}
+        return {"vinculados": vinc, "sugestoes": sug, "sugestoes_web": web, "busca_web_ativa": ia.configurada()}
 
     @r.post("/produtos/{pid}/fornecedores", status_code=201)
     def vincular(pid: int, body: Vinculo, u: UsuarioOS = Depends(exigir("fornecedor.vincular"))):
@@ -293,21 +345,12 @@ def rotas_fornecedores() -> APIRouter:
             if not f:
                 raise HTTPException(status_code=404, detail="Fornecedor nao encontrado.")
             p = um(conn, "select id, nome, descricao, fabricante, referencia from produtos where id = %s", (it["produto_id"],))
-            assunto, texto = rascunho_email(it, p, [], f, u.nome or u.email)
+            assunto, texto = rascunho_email([(it, p)], f, u.nome or u.email)
             if not body.registrar:
                 return {"assunto": assunto, "texto": texto, "para": f["email"], "registrada": False}
             assunto, texto = (body.assunto or assunto).strip(), (body.texto or texto).strip()
-            precos = [x["preco_compra"] for x in lista(conn, """
-                select cv.preco_compra from cotacao_valores cv join cotacoes c on c.id = cv.cotacao_id join itens i on i.id = c.item_id where i.produto_id = %s
-                union all select preco_compra from historico_importado where produto_id = %s""", (p["id"], p["id"]))]
-            motivo = texto_tem_preco(assunto + "\n" + texto, precos)
-            if motivo:
-                raise HTTPException(status_code=400, detail=f"Envio bloqueado. {motivo} Retire o valor e tente de novo.")
-            sid = conn.execute("insert into solicitacoes_cotacao (item_id, fornecedor_id, enviada_por, assunto, texto) values (%s, %s, %s, %s, %s) returning id",
-                               (body.item_id, body.fornecedor_id, u.id, assunto, texto)).fetchone()[0]
-            auditar(conn, origem=origem(u), entidade="solicitacao_cotacao", entidade_id=sid, acao="criar", user_id=u.id,
-                    depois={"item_id": body.item_id, "fornecedor_id": body.fornecedor_id})
-        return {"id": sid, "assunto": assunto, "texto": texto, "para": f["email"], "registrada": True}
+            sids = registrar_solicitacao(conn, u, [(it, p)], f, assunto, texto)
+        return {"id": sids[0], "assunto": assunto, "texto": texto, "para": f["email"], "registrada": True}
 
     @r.get("/itens/{item_id}/solicitacoes")
     def solicitacoes(item_id: int, u: UsuarioOS = Depends(exigir("fila.ver"))):

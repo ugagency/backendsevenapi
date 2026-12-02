@@ -232,6 +232,8 @@ def rotas_fila() -> APIRouter:
                                      from produto_juncoes j join produtos o on o.id = j.origem_id
                                      where j.destino_id = %s and j.desfeito_em is null order by j.em desc""", (pid,))
             ocorrencias = um(conn, "select count(*) n from itens where produto_id = %s", (pid,))["n"]
+            no_evento = um(conn, "select count(*) n from itens where numero_evento = %s and contas && %s::bigint[]",
+                           (it["numero_evento"], list(u.contas)))["n"]
         for a in anteriores:
             v = valores_visiveis(u, a)
             for k in ("preco_compra", "ipi", "frete", "preco_venda"):
@@ -256,7 +258,7 @@ def rotas_fila() -> APIRouter:
         item["quantidade"] = num(it["quantidade_total"])
         return {"item": item, "produto": p, "codigos": codigos, "contas": contas, "linhas": linhas, "ocorrencias": ocorrencias,
                 "anteriores": anteriores, "historico_importado": importado, "declinios": declinios, "andamentos": andamentos,
-                "mesma_referencia": parecidos, "juncoes": juncoes,
+                "mesma_referencia": parecidos, "juncoes": juncoes, "itens_no_evento": no_evento,
                 "transicoes": sorted(TRANSICOES.get(it["andamento"], set()))}
 
     @r.patch("/itens/{item_id}/andamento")
