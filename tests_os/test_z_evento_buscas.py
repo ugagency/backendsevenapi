@@ -245,3 +245,49 @@ def test_ia_identifica_o_passivo_da_conferencia(como, evento, monkeypatch, app):
         assert conn.execute("select nivel, metodo from os_homolog.produtos where id = %s", (com_ref,)).fetchone() == ("conferir", "pessoa")
     lista_conf = c.get("/os/conferencia").json()["produtos"]
     assert all("sugestao_ia" in x for x in lista_conf)
+
+
+@integ
+def test_envio_direto_do_email(como, evento, monkeypatch):
+    from os_api import email_envio
+    enviados = []
+
+    class SMTPFalso:
+        falhar = False
+
+        def __init__(self, host, porta, timeout=None):
+            assert host == "smtp.gmail.com" and porta == 587
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, u, s):
+            assert u == "ssysbot@gmail.com" and s == "senha-app"
+
+        def send_message(self, msg):
+            if SMTPFalso.falhar:
+                raise email_envio.smtplib.SMTPServerDisconnected("caiu")
+            enviados.append(msg)
+    monkeypatch.setattr(email_envio.smtplib, "SMTP", SMTPFalso)
+    for k, v in {"OS_SMTP_HOST": "smtp.gmail.com", "OS_SMTP_USUARIO": "ssysbot@gmail.com", "OS_SMTP_SENHA": "senha-app"}.items():
+        monkeypatch.setenv(k, v)
+    c = como("cotacao1")
+    corpo = {"fornecedor_id": evento["f"], "item_ids": evento["itens"]}
+    assert c.post("/os/eventos/T1001/solicitacoes", json=corpo).json()["envio_direto"] is True
+    r = c.post("/os/eventos/T1001/solicitacoes", json=corpo | {"registrar": True}).json()
+    assert r["enviado"] is True and len(enviados) == 1
+    m = enviados[0]
+    assert m["To"] == "f@x.com" and m["Cc"] == "cotacao1@teste" and m["Reply-To"] == "cotacao1@teste"
+    assert "Seven Suprimentos" in m["From"] and "R$" not in m.get_content()
+    su = URL.replace("os_app@", "postgres@")
+    conta = lambda: psycopg.connect(su).execute("select count(*) from os_homolog.solicitacoes_cotacao where canal = 'email_enviado'").fetchone()[0]
+    antes = conta()
+    SMTPFalso.falhar = True
+    r = c.post("/os/eventos/T1001/solicitacoes", json=corpo | {"registrar": True})
+    assert r.status_code == 502 and "Nada foi registrado" in r.json()["detail"] and conta() == antes

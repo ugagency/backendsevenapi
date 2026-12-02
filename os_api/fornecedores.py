@@ -10,7 +10,7 @@ from .acesso import UsuarioOS, exigir
 from .auditoria import auditar
 from .comum import exigir_conta, lista, num, origem, pode, um
 from .datas import limite_retorno
-from . import ia
+from . import email_envio, ia
 
 
 class Fornecedor(BaseModel):
@@ -131,7 +131,12 @@ def rascunho_email(itens, fornecedor, remetente, hoje=None):
 
 
 def registrar_solicitacao(conn, u, itens, f, assunto, texto):
-    """Bloqueia texto com preco e grava um registro por item (o pedido aparece na ficha de cada um)."""
+    """Bloqueia texto com preco e grava um registro por item (o pedido aparece na ficha de cada um).
+    Com o envio direto configurado, manda o e-mail na mesma transacao: se o envio falhar, nada fica registrado.
+    Devolve (ids, enviado)."""
+    enviar = email_envio.configurado()
+    if enviar and not (f.get("email") or "").strip():
+        raise HTTPException(status_code=400, detail="Este fornecedor nao tem e-mail cadastrado. Cadastre o e-mail para enviar.")
     pids = list({p["id"] for _, p in itens})
     precos = [x["preco_compra"] for x in lista(conn, """
         select cv.preco_compra from cotacao_valores cv join cotacoes c on c.id = cv.cotacao_id join itens i on i.id = c.item_id
@@ -141,12 +146,17 @@ def registrar_solicitacao(conn, u, itens, f, assunto, texto):
         raise HTTPException(status_code=400, detail=f"Envio bloqueado. {motivo} Retire o valor e tente de novo.")
     sids = []
     for it, _ in itens:
-        sid = conn.execute("insert into solicitacoes_cotacao (item_id, fornecedor_id, enviada_por, assunto, texto) values (%s, %s, %s, %s, %s) returning id",
-                           (it["id"], f["id"], u.id, assunto, texto)).fetchone()[0]
+        sid = conn.execute("insert into solicitacoes_cotacao (item_id, fornecedor_id, enviada_por, assunto, texto, canal) values (%s, %s, %s, %s, %s, %s) returning id",
+                           (it["id"], f["id"], u.id, assunto, texto, "email_enviado" if enviar else "email")).fetchone()[0]
         auditar(conn, origem=origem(u), entidade="solicitacao_cotacao", entidade_id=sid, acao="criar", user_id=u.id,
-                depois={"item_id": it["id"], "fornecedor_id": f["id"], "itens_no_email": len(itens)})
+                depois={"item_id": it["id"], "fornecedor_id": f["id"], "itens_no_email": len(itens), "enviado_pelo_sistema": enviar})
         sids.append(sid)
-    return sids
+    if enviar:
+        try:
+            email_envio.enviar(f["email"].strip(), assunto, texto, responder_para=u.email, copia=u.email)
+        except email_envio.EnvioFalhou as e:
+            raise HTTPException(status_code=502, detail=str(e))
+    return sids, enviar
 
 
 def rotas_fornecedores() -> APIRouter:
@@ -348,10 +358,11 @@ def rotas_fornecedores() -> APIRouter:
             p = um(conn, "select id, nome, descricao, fabricante, referencia from produtos where id = %s", (it["produto_id"],))
             assunto, texto = rascunho_email([(it, p)], f, u.nome or u.email)
             if not body.registrar:
-                return {"assunto": assunto, "texto": texto, "para": f["email"], "registrada": False}
+                return {"assunto": assunto, "texto": texto, "para": f["email"], "registrada": False,
+                        "envio_direto": email_envio.configurado()}
             assunto, texto = (body.assunto or assunto).strip(), (body.texto or texto).strip()
-            sids = registrar_solicitacao(conn, u, [(it, p)], f, assunto, texto)
-        return {"id": sids[0], "assunto": assunto, "texto": texto, "para": f["email"], "registrada": True}
+            sids, enviado = registrar_solicitacao(conn, u, [(it, p)], f, assunto, texto)
+        return {"id": sids[0], "assunto": assunto, "texto": texto, "para": f["email"], "registrada": True, "enviado": enviado}
 
     @r.get("/itens/{item_id}/solicitacoes")
     def solicitacoes(item_id: int, u: UsuarioOS = Depends(exigir("fila.ver"))):

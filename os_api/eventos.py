@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from . import db
 from .acesso import UsuarioOS, exigir
 from .comum import lista, num, um
+from . import email_envio
 from .fornecedores import registrar_solicitacao, rascunho_email
 
 
@@ -94,9 +95,10 @@ def rotas_eventos() -> APIRouter:
                            | {"id": itens[x]["produto_id"]}) for x in dict.fromkeys(body.item_ids)]
             assunto, texto = rascunho_email(escolhidos, f, u.nome or u.email)
             if not body.registrar:
-                return {"assunto": assunto, "texto": texto, "para": f["email"], "registrada": False}
+                return {"assunto": assunto, "texto": texto, "para": f["email"], "registrada": False,
+                        "envio_direto": email_envio.configurado()}
             assunto, texto = (body.assunto or assunto).strip(), (body.texto or texto).strip()
-            ids = registrar_solicitacao(conn, u, escolhidos, f, assunto, texto)
-        return {"ids": ids, "assunto": assunto, "texto": texto, "para": f["email"], "registrada": True}
+            ids, enviado = registrar_solicitacao(conn, u, escolhidos, f, assunto, texto)
+        return {"ids": ids, "assunto": assunto, "texto": texto, "para": f["email"], "registrada": True, "enviado": enviado}
 
     return r
