@@ -2,7 +2,7 @@
 --
 -- Como funciona
 --   * Produto que cai em 'conferir' (descricao sem fabricante/referencia e sem estrutura) fica com ia_processado_em vazio.
---   * A cada 3 minutos o pg_cron chama <schema>.ia_tick(). Se houver produto pendente, ele chama a API do Seven OS
+--   * A cada minuto o pg_cron chama <schema>.ia_tick(). Se houver produto pendente, ele chama a API do Seven OS
 --     (POST /os/tarefas/ia, com o token desta base). A API manda a descricao para a IA, que extrai fabricante,
 --     referencia e especificacao. Com referencia ou especificacao completa, o produto vira 'provavel' (metodo 'ia') e sai
 --     da conferencia. Sem isso, continua em 'conferir' e ganha uma sugestao pronta de produto parecido.
@@ -45,9 +45,9 @@ begin
   end loop;
 end $do$;
 
--- Job a cada 3 minutos, so para o schema em uso hoje (os_homolog). No corte para 'os', trocar aqui.
+-- Job a cada minuto, so para o schema em uso hoje (os_homolog). No corte para 'os', trocar aqui.
 select cron.unschedule('seven-os-ia') where exists (select 1 from cron.job where jobname = 'seven-os-ia');
-select cron.schedule('seven-os-ia', '*/3 * * * *', 'select os_homolog.ia_tick();');
+select cron.schedule('seven-os-ia', '* * * * *', 'select os_homolog.ia_tick();');
 
 -- Token para a variavel OS_TAREFAS_TOKEN da Vercel (projeto seven-os-api):
 select valor as os_tarefas_token from os_homolog.config_interna where chave = 'tarefas.token';

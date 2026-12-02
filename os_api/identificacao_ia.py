@@ -26,9 +26,13 @@ SISTEMA_EXTRACAO = (
     '"termos_busca":[],"motivo":""}. '
     "classe referencia: o texto traz o codigo do fabricante (part number, modelo) de uma peca especifica; preencha "
     "fabricante (a marca) e referencia exatamente como aparecem no texto. "
-    "classe especificacao: item padronizado, com tipo e medidas, material ou norma suficientes para qualquer fornecedor "
-    "cotar a mesma coisa (ex.: parafuso sextavado M12x50 aco inox A2 DIN 933). "
-    "classe insuficiente: falta informacao para saber exatamente qual peca e. "
+    "classe especificacao: item padronizado, sem marca obrigatoria, em que o texto traz o tipo e as caracteristicas que "
+    "definem a compra (medidas principais, material ou norma, classe de pressao, tensao, corrente etc.), de modo que dois "
+    "fornecedores cotariam a mesma coisa. Exemplos: parafuso sextavado M12x50 aco inox A2 DIN 933; flange sobreposto aco "
+    "carbono ASTM A181 1 1/2 pol 150 lb face com ressalto; chapa inox AISI 304 360 x 1000 x 0,3 mm; elo fusivel tipo K 50 A. "
+    "Texto longo de especificacao tecnica tambem conta, se definir o item. "
+    "classe insuficiente: falta informacao para saber exatamente qual peca e (ex.: perfil de aco sem formato nem medida, "
+    "so a classificacao fiscal, 'conforme amostra', so o codigo do desenho sem dizer o que e). "
     "tipo = nome curto do item em portugues. especificacao = medidas e caracteristicas principais em uma linha. "
     "termos_busca = ate 6 palavras ou codigos para achar a mesma peca num cadastro, com abreviacoes expandidas "
     "(ex.: ROL vira ROLAMENTO). Nunca invente fabricante ou referencia que nao estejam escritos no texto.")
