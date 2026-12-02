@@ -36,6 +36,8 @@ def _it(i, prazo, uf="MG"):
 def test_rascunho_um_e_varios_itens():
     f = {"contato": "Ana"}
     a, t = rascunho_email([_it(1, date(2026, 12, 7))], f, "Karen", hoje=date(2026, 12, 2))
+    assert t.startswith("Ola, Ana,")
+    assert rascunho_email([_it(1, None)], {"contato": None, "nome": "ROLAMENTOS BETIM"}, "K")[1].startswith("Ola, ROLAMENTOS BETIM,")
     assert a == "Cotacao: PECA 1" and "o item abaixo" in t and "ate 04/12/2026" in t and "Local de entrega (UF): MG" in t
     a, t = rascunho_email([_it(1, date(2026, 12, 7)), _it(2, date(2026, 12, 10))], f, "Karen", hoje=date(2026, 12, 2))
     assert a.startswith("Cotacao: 2 itens") and "1. PECA 1" in t and "2. PECA 2" in t and "de cada item" in t

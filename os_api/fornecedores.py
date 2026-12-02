@@ -99,7 +99,8 @@ def rascunho_email(itens, fornecedor, remetente, hoje=None):
     """itens = [(item, produto), ...] do mesmo evento. Um item mantem o texto de sempre; varios viram uma lista.
     A data pedida e o dia util anterior ao termino do evento (o mais cedo entre os itens)."""
     multi = len(itens) > 1
-    linhas = [f"Prezados{', ' + fornecedor['contato'] if fornecedor.get('contato') else ''},", "",
+    saudacao = (fornecedor.get("contato") or "").strip() or (fornecedor.get("nome") or "").strip()
+    linhas = [f"Ola, {saudacao}," if saudacao else "Ola,", "",
               f"Solicitamos cotacao para {'os itens abaixo' if multi else 'o item abaixo'}:", ""]
     ufs = {it["uf"] for it, _ in itens}
     for n, (it, p) in enumerate(itens, 1):
