@@ -82,7 +82,7 @@ def test_02_ficha(como):
     f = como("cotacao").get(f"/os/itens/{ESTADO['t1001']}").json()
     assert f["produto"]["fabricante"] == "SKF" and f["produto"]["nivel"] == "certeza"
     assert len(f["linhas"]) == 2 and len(f["contas"]) == 2 and f["ocorrencias"] == 3
-    assert {a["numero_evento"] for a in f["anteriores"]} == {"T0900", "T1004"}
+    assert f["anteriores"] == []  # T0900 e T1004 existem, mas sem cotacao no Seven OS ainda: nao aparecem
     assert [p["id"] for p in f["mesma_referencia"]] == [ESTADO["p2"]]
 
 

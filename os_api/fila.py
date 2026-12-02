@@ -211,12 +211,15 @@ def rotas_fila() -> APIRouter:
                 left join cotacao_valores cv on cv.cotacao_id = c.id
                 left join fornecedores f on f.id = c.fornecedor_id
                 left join resultados rs on rs.item_id = i.id
-                where i.produto_id = %s and i.id <> %s and i.contas && %s::bigint[] order by i.capturado_em desc nulls last limit 30""",
+                where i.produto_id = %s and i.id <> %s and i.contas && %s::bigint[]
+                  and (c.id is not null or rs.resultado is not null)  -- so o que foi cotado (ou teve resultado) no Seven OS
+                order by i.capturado_em desc nulls last limit 30""",
                                (pid, item_id, list(u.contas)))
             importado = lista(conn, """select origem, data_ref, fornecedor_texto, status, preco_compra, ipi, frete, preco_venda, margem,
                                        linha_original->>'evento' evento, linha_original->>'quantidade' quantidade,
                                        linha_original->>'_pedido_venda' pedido_venda
                                        from historico_importado where produto_id = %s
+                                         and nullif(trim(fornecedor_texto), '') is not null and preco_compra > 0
                                        order by data_ref desc nulls last, preco_compra desc nulls last limit 30""", (pid,))
             declinios = lista(conn, """select d.em, d.motivo, i.numero_evento, coalesce(nullif(us.nome, ''), us.email) por
                                        from declinados d join itens i on i.id = d.item_id left join usuarios us on us.user_id = d.por
