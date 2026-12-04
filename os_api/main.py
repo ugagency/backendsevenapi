@@ -1,7 +1,10 @@
+import logging
 import time
 from contextlib import asynccontextmanager
 
+import psycopg
 from fastapi import APIRouter, Depends, FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import VERSAO, db
@@ -21,6 +24,8 @@ from .produtos import rotas_produtos
 from .relatorios import rotas_relatorios
 from .auth import usuario_atual
 from .config import Config
+
+log = logging.getLogger("seven_os")
 
 
 LENTO_MS = 500
@@ -48,6 +53,21 @@ def criar_app(cfg: Config = None, iniciar_banco: bool = True) -> FastAPI:
         expose_headers=["Content-Disposition"],
         allow_headers=["Authorization", "Content-Type"],
     )
+
+    # Erro de banco vira resposta JSON com CORS (sem isso o navegador so ve "nao foi possivel falar com o servidor").
+    # Tabela ou coluna inexistente quase sempre e migracao pendente no Supabase: a mensagem diz isso.
+    @app.exception_handler(psycopg.errors.UndefinedTable)
+    @app.exception_handler(psycopg.errors.UndefinedColumn)
+    @app.exception_handler(psycopg.errors.UndefinedFunction)
+    async def migracao_pendente(request, exc):
+        log.error("migracao pendente? %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse(status_code=503, content={"detail": "O banco ainda nao tem a atualizacao desta funcao. "
+                                                                "Rode no Supabase as migracoes pendentes (migrations/os) e tente de novo."})
+
+    @app.exception_handler(psycopg.Error)
+    async def erro_banco(request, exc):
+        log.exception("erro de banco em %s %s", request.method, request.url.path)
+        return JSONResponse(status_code=500, content={"detail": "Erro no banco de dados. Tente de novo; se continuar, avise o suporte."})
 
     @app.middleware("http")
     async def tempo(request, call_next):

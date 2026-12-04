@@ -62,3 +62,22 @@ def test_formato_desconhecido_vai_para_o_supabase(chave):
     assert auth._validar_local(cfg(), "nao-e-jwt") is auth._INDEFINIDO
     hs = jwt.encode({"sub": "u1"}, "segredo", algorithm="HS256")
     assert auth._validar_local(cfg(), hs) is auth._INDEFINIDO
+
+
+def test_tabela_inexistente_vira_503_com_cors():
+    """Migracao pendente nao pode virar 'falha de rede' no navegador: resposta JSON com cabecalho CORS."""
+    import psycopg
+    from fastapi.testclient import TestClient
+    from os_api.main import criar_app
+    from os_api.config import Config
+    import dataclasses
+    cfg = dataclasses.replace(Config.do_ambiente(), cors_origens=("https://x.test",))
+    app = criar_app(cfg, iniciar_banco=False)
+
+    @app.get("/os/teste-falta-tabela")
+    def falha():
+        raise psycopg.errors.UndefinedTable("relation \"x\" does not exist")
+
+    r = TestClient(app, raise_server_exceptions=False).get("/os/teste-falta-tabela", headers={"Origin": "https://x.test"})
+    assert r.status_code == 503 and "migracoes" in r.json()["detail"]
+    assert r.headers.get("access-control-allow-origin") == "https://x.test"
