@@ -26,9 +26,9 @@ where (nullif(trim(f.contato), '') is not null or nullif(trim(f.email), '') is n
 
 alter table solicitacoes_cotacao add column if not exists contato_id bigint references fornecedor_contatos(id);
 
--- lista provisoria de motivos de declinio, ate a Seven mandar a da planilha (editavel em Admin)
+-- motivos de declinio da planilha da Seven (coluna STATUS, dez/2026); editavel em Admin
 insert into parametros (chave, valor) values ('listas.motivos_declinio',
-  '["Sem fornecedor para o item", "Preço não competitivo", "Prazo de entrega incompatível", "Fora do nosso segmento", "Quantidade inviável", "Especificação insuficiente", "Prazo do evento curto demais", "Outro"]'::jsonb)
+  '["Fornecedor não respondeu", "Fornecedor não respondeu a tempo", "Declinei por análise própria", "Falta informações ou divergências", "Fornecedor já atende o cliente final", "Não trabalham com revenda", "Não atinge faturamento mínimo ou quantidade mínima"]'::jsonb)
 on conflict (chave) do nothing;
 $ddl$;
 begin

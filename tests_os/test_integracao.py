@@ -186,13 +186,13 @@ def test_07_declinio_guarda_motivo_e_recorrencia(como):
     assert c.patch(f"/os/itens/{i2}/andamento", json={"para": "declinada"}).status_code == 400
     assert c.patch(f"/os/itens/{i2}/andamento", json={"para": "ganha"}).status_code == 400
     motivos = c.get("/os/listas/motivos-declinio").json()["motivos"]
-    assert "Outro" in motivos  # lista provisoria da migration 010, editavel em Admin
+    assert "Fornecedor não respondeu" in motivos and "Outro" not in motivos  # lista da planilha da Seven (migration 010/012)
     assert c.patch(f"/os/itens/{i2}/andamento", json={"para": "declinada", "motivo": "texto livre"}).status_code == 400  # precisa da lista
-    assert c.patch(f"/os/itens/{i2}/andamento", json={"para": "declinada", "categoria": "Outro"}).status_code == 400  # Outro pede detalhe
-    assert c.patch(f"/os/itens/{i2}/andamento", json={"para": "declinada", "categoria": "Outro", "motivo": "Sem fornecedor homologado"}).status_code == 200
+    assert c.patch(f"/os/itens/{i2}/andamento", json={"para": "declinada", "categoria": "Outro"}).status_code == 400  # fora da lista
+    assert c.patch(f"/os/itens/{i2}/andamento", json={"para": "declinada", "categoria": "Declinei por análise própria", "motivo": "Sem fornecedor homologado"}).status_code == 200
     assert "T1002" not in {i["numero_evento"] for i in c.get("/os/fila").json()["itens"]}
     f = c.get(f"/os/itens/{i2}").json()
-    assert f["declinios"][0]["motivo"] == "Outro: Sem fornecedor homologado" and f["andamentos"][0]["para"] == "declinada"
+    assert f["declinios"][0]["motivo"] == "Declinei por análise própria: Sem fornecedor homologado" and f["andamentos"][0]["para"] == "declinada"
     assert item(c, "T1002")["declinios"] == 1
     assert como("suporte").patch(f"/os/itens/{i2}/andamento", json={"para": "a_cotar"}).status_code == 403
     assert como("cotacao").patch(f"/os/itens/{i2}/andamento", json={"para": "a_cotar"}).status_code == 200

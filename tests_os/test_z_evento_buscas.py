@@ -422,3 +422,13 @@ def test_cotada_sem_pedido_e_taxa_de_vitoria(como):
     assert vit() != antes and "20 dias" in vit()
     assert adm.post(f"/os/itens/{velho}/resultado", json={"resultado": "cotada"}).json()["andamento"] == "enviada"
     assert vit() == antes
+
+
+def test_carga_base_nov2026_pseudo_fornecedor_e_data_texto():
+    from os_api import carga_base as cb
+    assert cb.nomes_fornecedor("WEIR — NECESSITA VALIDAÇÃO") == ["WEIR"]
+    assert cb.nomes_fornecedor("ABB (VER GUSTAVO)") == ["ABB"]
+    assert cb.nomes_fornecedor("SEM DESCRIÇÃO") == [] and cb.nomes_fornecedor("MARCA NAO ENCONTRADA") == []
+    assert cb.nomes_fornecedor("SEMIKRON") == ["SEMIKRON"] and cb.nomes_fornecedor("FATTO/BAWEX") == ["FATTO", "BAWEX"]
+    from datetime import date
+    assert cb._data("25/09/26") == date(2026, 9, 25) and cb._data("31/02/26") is None

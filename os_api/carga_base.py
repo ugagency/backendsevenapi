@@ -20,9 +20,14 @@ from psycopg.types.json import Jsonb
 
 ORIGEM = "base_seven"
 PSEUDO = {"", "0", "DECLINAR", "DECLINADO", "NECESSITA VALIDACAO", "PROCURAR", "INTERNET", "VERIFICAR", "SEM FORNECEDOR",
-          "NAO ENCONTRADO", "NAO LOCALIZADO", "AGUARDANDO", "PESQUISAR", "N/A", "-"}
+          "NAO ENCONTRADO", "NAO LOCALIZADO", "AGUARDANDO", "PESQUISAR", "N/A", "-", "MARCA NAO ENCONTRADA",
+          "ANALISE QUIMICA", "DIVERSOS"}
+# textos de andamento escritos na coluna FORNECEDOR (base de nov/2026): nao sao fornecedores
+NAO_FORNECEDOR = re.compile(r"^(SEM\b|SEM$|VER\b|NAO\b|NECESSITA\b|DECLIN|DELCIN|PROCURAR|REAGENTES SEM|MARCA NAO)")
+# sufixo de pendencia junto do nome: "WEIR — NECESSITA VALIDACAO", "ORTTA (VALIDAR)", "ABB (VER GUSTAVO)"
+SUFIXO = re.compile(r"\s*([-–—]\s*NECESSITA.*|\((NECESSITA|VALIDAR|VER\b|PEGAR).*\)?)$")
 COLUNAS = {"VENDEDOR": "vendedor", "NUMERO DE REFERENCIA": "referencia", "NUMERO DO EVENTO": "evento", "CODITEM": "codigo",
-           "UF VALE": "uf", "DATA": "data", "DESCRICAO DO CLIENTE": "descricao", "QUANTIDADE": "quantidade",
+           "UF VALE": "uf", "DATA": "data", "DATA VENCIMENTO": "data", "DESCRICAO DO CLIENTE": "descricao", "QUANTIDADE": "quantidade",
            "UNID MED": "unidade", "FORNECEDOR": "fornecedor", "PRECO DE COMPRA UNITARIO AJUSTADO": "preco_compra",
            "IPI %": "ipi", "FRETE GERAL %": "frete", "MARGEM FINAL": "margem", "PRECO VENDA S/DIFAL": "preco_venda",
            "STATUS": "status"}
@@ -62,6 +67,13 @@ def _data(v) -> Optional[date]:
         return v.date()
     if isinstance(v, date):
         return v
+    m = re.fullmatch(r"\s*(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})\s*", str(v or ""))  # "25/09/26" digitado como texto
+    if m:
+        d, mes, a = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            return date(a + 2000 if a < 100 else a, mes, d)
+        except ValueError:
+            return None
     return None
 
 
@@ -71,7 +83,9 @@ def nomes_fornecedor(texto) -> list:
         return []  # link de loja ou e-mail: compra na internet, nao e cadastro de fornecedor
     saida = []
     for parte in re.split(r"\s*/\s*|\s+E\s+|\s*\+\s*", str(texto or ""), flags=re.I):
-        nome = re.sub(r"\s+", " ", parte).strip(" .-").upper()
+        nome = SUFIXO.sub("", re.sub(r"\s+", " ", parte).strip(" .-").upper()).strip(" .-–—")
+        if nome and NAO_FORNECEDOR.match(_sem_acento(nome)):
+            continue
         if nome and _sem_acento(nome) not in PSEUDO and not nome.isdigit() and len(nome) >= 2 and nome.count("-") < 3:
             saida.append(nome)
     return saida
@@ -105,7 +119,7 @@ def ler_planilha(conteudo: bytes) -> tuple:
             # a planilha traz FRETE GERAL em %; o OS guarda frete em R$ por unidade (como na tela de cotacao)
             "frete": round(compra * frete_pct / 100, 4) if compra and compra > 0 and frete_pct is not None else (0.0 if frete_pct == 0 else None),
             "margem": _num(d.get("margem")), "preco_venda": venda if venda and venda > 0 else None,
-            "declinou": _sem_acento(forn) in ("DECLINAR", "DECLINADO"), "status_planilha": str(d.get("status") or "").strip(),
+            "declinou": bool(re.match(r"(DECLIN|DELCIN)", _sem_acento(forn))), "status_planilha": str(d.get("status") or "").strip(),
             "data": _data(d.get("data")),
             "original": {k: (v.isoformat() if isinstance(v, (date, datetime)) else v) for k, v in d.items()},
         })
