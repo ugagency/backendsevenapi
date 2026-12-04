@@ -53,7 +53,7 @@ def calcular_painel(conn, u: UsuarioOS, dias: int, conta: Optional[int]):
                       where i.contas && %(c)s::bigint[] and i.capturado_em >= now() - make_interval(days => %(d)s)""", p)
     ind.append({"chave": "declinio", "titulo": "Taxa de declínio",
                 "valor": round(100.0 * dec["declinados"] / dec["total"], 1) if dec["total"] else None, "unidade": "%",
-                "detalhe": f"{dec['declinados']} de {dec['total']} itens capturados no período. Sem quebra por categoria: a captura não traz categoria.",
+                "detalhe": f"{dec['declinados']} de {dec['total']} itens capturados no período.",
                 "link": "/os?situacao=todos&andamento=declinada", "disponivel": bool(dec["total"])})
 
     motivos = lista(conn, """select coalesce(d.categoria, 'Sem categoria (antes da lista)') motivo, count(*) itens
