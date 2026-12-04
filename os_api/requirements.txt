@@ -1,4 +1,4 @@
-fastapi
+fastapi==0.165.1
 uvicorn
 httpx
 PyJWT[crypto]

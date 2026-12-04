@@ -1,3 +1,4 @@
+import inspect
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -41,7 +42,12 @@ def criar_app(cfg: Config = None, iniciar_banco: bool = True) -> FastAPI:
         yield
         db.encerrar()
 
-    app = FastAPI(title="Seven OS API", version=VERSAO, lifespan=ciclo)
+    # A Vercel liga o OpenTelemetry dela no runtime, numa versao incompativel com a telemetria nativa das FastAPI
+    # recentes (TypeError em get_logger em toda chamada). O OS nao usa essa telemetria: desligada.
+    extra = {}
+    if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+        extra["telemetry"] = {"tracing": False, "metrics": False, "logs": False}
+    app = FastAPI(title="Seven OS API", version=VERSAO, lifespan=ciclo, **extra)
     if iniciar_banco:
         db.configurar(cfg)
     app.state.cfg = cfg
