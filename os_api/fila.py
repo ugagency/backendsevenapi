@@ -44,7 +44,7 @@ class Andamento(BaseModel):
     categoria: Optional[str] = None  # motivo de declinio escolhido na lista listas.motivos_declinio
 
 
-# O Coupa so avisa quando a Seven ganha. Cotada sem pedido ate N dias depois do encerramento conta como nao ganha
+# O Coupa so avisa quando a Seven ganha. Enviada sem pedido ate N dias depois do encerramento conta como perdida
 # (so nos indicadores e na etiqueta; o item continua 'enviada' e pode virar ganha se o pedido chegar depois).
 DIAS_SEM_GANHO_PADRAO = 15
 DIAS_SEM_GANHO_SQL = f"coalesce((select (valor #>> '{{}}')::int from parametros where chave = 'resultado.dias_sem_ganho'), {DIAS_SEM_GANHO_PADRAO})"

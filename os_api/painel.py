@@ -110,7 +110,7 @@ def calcular_painel(conn, u: UsuarioOS, dias: int, conta: Optional[int]):
         ok = rs["n"] >= minimo
         ind.append({"chave": "vitoria", "titulo": "Taxa de vitória", "valor": round(100.0 * rs["ganhas"] / rs["n"], 1) if ok else None,
                     "unidade": "%", "restrito": True,
-                    "detalhe": f"{rs['ganhas']} ganhas em {rs['n']} cotadas (sem pedido {dias} dias depois do encerramento conta como não ganha)",
+                    "detalhe": f"{rs['ganhas']} ganhas em {rs['n']} enviadas ao Coupa (sem pedido {dias} dias depois do encerramento conta como perdida)",
                     "disponivel": ok, "motivo": None if ok else f"Há {rs['n']} cotação(ões) com resultado conhecido e o mínimo é {minimo}."})
     for i in ind:
         i.setdefault("disponivel", True)

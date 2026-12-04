@@ -181,7 +181,7 @@ def rotas_cotacao() -> APIRouter:
 
     @r.post("/itens/{item_id}/resultado")
     def resultado(item_id: int, body: Resultado, u: UsuarioOS = Depends(exigir("cotacao.lancar"))):
-        # O Coupa so avisa ganho: o normal e marcar 'ganha'. 'cotada' desfaz um ganho marcado por engano.
+        # O Coupa so avisa ganho: o normal e marcar 'ganha'. 'cotada' desfaz um ganho marcado por engano (volta para enviada).
         # 'perdida' fica so para quando a Seven souber do resultado por outro meio.
         if body.resultado not in ("ganha", "perdida", "cotada"):
             raise HTTPException(status_code=400, detail="Resultado: ganha, perdida ou cotada (desfazer).")
