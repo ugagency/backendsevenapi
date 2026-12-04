@@ -11,7 +11,7 @@ from .assistente import rotas_assistente, rotas_ferramenta_agente
 from .buscas import rotas_buscas
 from .captura import rotas_captura
 from .cotacao import rotas_cotacao
-from .distribuicao import rotas_distribuicao
+from .distribuicao import rotas_distribuicao, rotas_tarefas_distribuicao
 from .eventos import rotas_eventos
 from .fila import rotas_fila
 from .fornecedores import rotas_fornecedores
@@ -81,6 +81,7 @@ def criar_app(cfg: Config = None, iniciar_banco: bool = True) -> FastAPI:
     app.include_router(publico)
     app.include_router(rotas_ferramenta_agente())  # protegida pelo codigo de sessao do agente, nao pelo login
     app.include_router(rotas_tarefas_ia())  # chamada pelo pg_cron, protegida pelo token OS_TAREFAS_TOKEN
+    app.include_router(rotas_tarefas_distribuicao())  # pg_cron: itens novos entre a equipe do dia
     app.include_router(protegido)
     for rotas in (rotas_admin, rotas_fila, rotas_produtos, rotas_fornecedores, rotas_cotacao, rotas_captura,
                   rotas_painel, rotas_assistente, rotas_relatorios, rotas_eventos, rotas_buscas, rotas_ia_admin, rotas_distribuicao):

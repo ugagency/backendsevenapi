@@ -1,8 +1,10 @@
 """Divisao dos itens entre cotadores: quem distribui (Administrador, Supervisor) escolhe para quem vai cada item,
 na mao ou em rodizio automatico. O responsavel e itens.responsavel_id; quem assume a cotacao tambem vira responsavel."""
+import hmac
+import os
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
 from . import db
@@ -23,6 +25,7 @@ class DistribuirAuto(BaseModel):
     conta: Optional[int] = None
     aba: Optional[str] = None
     redistribuir: bool = False  # True: inclui itens que ja tem responsavel (ainda a cotar)
+    manter_no_dia: bool = True  # True: grava a equipe do dia e os itens novos do dia seguem a mesma regra sozinhos
 
 
 def _equipe(conn):
@@ -30,6 +33,124 @@ def _equipe(conn):
                                  coalesce(array_agg(uc.conta_id) filter (where uc.conta_id is not null), '{}') contas
                           from usuarios u left join usuario_contas uc on uc.user_id = u.user_id
                           where u.ativo and u.perfil = any(%s) group by 1, 2, 3 order by 2""", (list(PERFIS_QUE_COTAM),))
+
+
+def hoje(conn):
+    return um(conn, "select (now() at time zone 'America/Sao_Paulo')::date d")["d"]
+
+
+def nome_grupo(g: str) -> str:
+    return f"Evento {g[7:]} (sem marca)" if g.startswith("evento:") else g
+
+
+# grupo do item: a marca (fabricante do produto, normalizado); sem marca, o proprio evento fica junto
+GRUPO_SQL = """coalesce(nullif(upper(regexp_replace(trim(p.fabricante), '\\s+', ' ', 'g')), ''), 'evento:' || i.numero_evento)"""
+
+
+def distribuir_por_marca(conn, pessoas, dia, por=None, contas_visiveis=None, conta=None, aba=None, redistribuir=False):
+    """No mesmo dia, todos os itens da mesma marca vao para a mesma pessoa. Uma marca nova no dia vai para quem tem
+    menos itens hoje, evitando quem ficou com ela ontem (para a marca rodar entre a equipe). Respeita as filiais."""
+    cond = ["i.andamento = 'a_cotar'", "(i.prazo is null or i.prazo >= %s)"]
+    par = [dia]
+    if contas_visiveis is not None:
+        cond.append("i.contas && %s::bigint[]"); par.append(contas_visiveis)
+    if not redistribuir:
+        cond.append("i.responsavel_id is null")
+    if conta:
+        cond.append("%s = any(i.contas)"); par.append(conta)
+    if aba:
+        cond.append("i.aba = %s"); par.append(aba)
+    itens = lista(conn, f"""select i.id, i.contas, {GRUPO_SQL} grupo from itens i join produtos p on p.id = i.produto_id
+                            where {' and '.join(cond)} order by i.prazo nulls last, i.id""", par)
+    grupos = {}
+    for it in itens:
+        grupos.setdefault(it["grupo"], []).append(it)
+    ids_pessoas = {p["user_id"] for p in pessoas}
+    if redistribuir and grupos:
+        conn.execute("delete from distribuicao_grupo_dia where dia = %s and grupo = any(%s)", (dia, list(grupos)))
+    dono_hoje = {r["grupo"]: r["user_id"] for r in lista(conn, "select grupo, user_id::text user_id from distribuicao_grupo_dia where dia = %s", (dia,))}
+    dono_ontem = {r["grupo"]: r["user_id"] for r in lista(conn, "select grupo, user_id::text user_id from distribuicao_grupo_dia where dia = %s::date - 1", (dia,))}
+    carga = {p["user_id"]: 0 for p in pessoas}
+    for r in lista(conn, "select user_id::text user_id, sum(itens) n from distribuicao_grupo_dia where dia = %s group by 1", (dia,)):
+        if r["user_id"] in carga:
+            carga[r["user_id"]] = int(r["n"])
+    acesso = {p["user_id"]: set(p["contas"]) for p in pessoas}
+    nomes = {p["user_id"]: p["nome"] for p in pessoas}
+    por_pessoa = {p["user_id"]: [] for p in pessoas}
+    sem_ninguem, marcas_novas = 0, 0
+
+    def escolher(its, ontem):
+        aptos = [uid for uid in carga if all(set(it["contas"]) & acesso[uid] for it in its)]
+        if not aptos:
+            aptos = [uid for uid in carga if any(set(it["contas"]) & acesso[uid] for it in its)]
+        # quem ficou com a marca ontem so leva de novo se os outros ja estiverem bem mais cheios hoje
+        return min(aptos, key=lambda uid: (carga[uid] + (len(its) if uid == ontem else 0), nomes[uid])) if aptos else None
+
+    # marcas que ja tem dono hoje primeiro; as novas, da maior para a menor, para equilibrar melhor
+    ordem = sorted(grupos, key=lambda g: (g not in dono_hoje or dono_hoje[g] not in ids_pessoas, -len(grupos[g]), g))
+    for g in ordem:
+        its = grupos[g]
+        dono = dono_hoje.get(g) if dono_hoje.get(g) in ids_pessoas else None
+        if not dono:
+            dono = escolher(its, dono_ontem.get(g))
+            if dono:
+                marcas_novas += 1
+        if not dono:
+            sem_ninguem += len(its)
+            continue
+        meus = [it for it in its if set(it["contas"]) & acesso[dono]]
+        for it in its:
+            if it in meus:
+                continue
+            outro = escolher([it], None)  # item de filial que o dono nao atende
+            if outro:
+                por_pessoa[outro].append(it["id"]); carga[outro] += 1
+            else:
+                sem_ninguem += 1
+        if meus:
+            por_pessoa[dono].extend(it["id"] for it in meus)
+            carga[dono] += len(meus)
+            conn.execute("""insert into distribuicao_grupo_dia (dia, grupo, user_id, itens) values (%s, %s, %s, %s)
+                            on conflict (dia, grupo) do update set user_id = excluded.user_id,
+                              itens = case when distribuicao_grupo_dia.user_id = excluded.user_id
+                                           then distribuicao_grupo_dia.itens + excluded.itens else excluded.itens end""",
+                         (dia, g, dono, len(meus)))
+    for uid, ids in por_pessoa.items():
+        if ids:
+            conn.execute("""update itens set responsavel_id = %s, distribuido_em = now(), distribuido_por = %s, atualizado_em = now()
+                            where id = any(%s)""", (uid, por, ids))
+    resumo = [{"nome": nomes[uid], "itens": len(ids)} for uid, ids in por_pessoa.items()]
+    return {"distribuidos": sum(x["itens"] for x in resumo), "por_pessoa": resumo, "marcas_novas": marcas_novas,
+            "sem_pessoa_com_acesso": sem_ninguem}
+
+
+def distribuir_novos(conn) -> dict:
+    """Chamado pelo pg_cron: distribui os itens a cotar sem responsavel entre a equipe do dia, pela mesma regra."""
+    d = hoje(conn)
+    ids = [r["user_id"] for r in lista(conn, "select user_id::text user_id from distribuicao_equipe_dia where dia = %s", (d,))]
+    pessoas = [p for p in _equipe(conn) if p["user_id"] in ids]
+    if not pessoas:
+        return {"distribuidos": 0, "motivo": "sem equipe do dia"}
+    res = distribuir_por_marca(conn, pessoas, d)
+    if res["distribuidos"]:
+        auditar(conn, origem="robo", entidade="fila", acao="alterar", user_id=None,
+                depois={"distribuicao_automatica": res["por_pessoa"], "equipe_do_dia": True})
+    return res
+
+
+def rotas_tarefas_distribuicao() -> APIRouter:
+    """Chamada pelo pg_cron, sem login: protegida pelo token OS_TAREFAS_TOKEN."""
+    r = APIRouter(prefix="/os")
+
+    @r.post("/tarefas/distribuir")
+    def tarefa(x_tarefa_token: str = Header(default="")):
+        esperado = os.getenv("OS_TAREFAS_TOKEN", "")
+        if not esperado or not hmac.compare_digest(x_tarefa_token, esperado):
+            raise HTTPException(status_code=401, detail="Token invalido.")
+        with db.conexao() as conn:
+            return distribuir_novos(conn)
+
+    return r
 
 
 def rotas_distribuicao() -> APIRouter:
@@ -91,33 +212,39 @@ def rotas_distribuicao() -> APIRouter:
             pessoas = [equipe[x] for x in dict.fromkeys(body.user_ids) if x in equipe]
             if not pessoas:
                 raise HTTPException(status_code=404, detail="Nenhuma das pessoas escolhidas esta ativa.")
-            cond, par = ["i.contas && %s::bigint[]", "i.andamento = 'a_cotar'", "(i.prazo is null or i.prazo >= current_date)"], [list(u.contas)]
-            if not body.redistribuir:
-                cond.append("i.responsavel_id is null")
-            if body.conta:
-                cond.append("%s = any(i.contas)"); par.append(body.conta)
-            if body.aba:
-                cond.append("i.aba = %s"); par.append(body.aba)
-            itens = lista(conn, f"select i.id, i.contas from itens i where {' and '.join(cond)} order by i.prazo nulls last, i.id", par)
-            # rodizio: cada item vai para a proxima pessoa que tem acesso a filial dele, equilibrando a quantidade
-            carga = {p["user_id"]: 0 for p in pessoas}
-            por_pessoa = {p["user_id"]: [] for p in pessoas}
-            sem_ninguem = 0
-            for it in itens:
-                aptos = [p for p in pessoas if set(it["contas"]) & set(p["contas"])]
-                if not aptos:
-                    sem_ninguem += 1
-                    continue
-                esc = min(aptos, key=lambda p: carga[p["user_id"]])
-                carga[esc["user_id"]] += 1
-                por_pessoa[esc["user_id"]].append(it["id"])
-            for uid, ids in por_pessoa.items():
-                if ids:
-                    conn.execute("""update itens set responsavel_id = %s, distribuido_em = now(), distribuido_por = %s, atualizado_em = now()
-                                    where id = any(%s)""", (uid, u.id, ids))
-            resumo = [{"nome": equipe[uid]["nome"], "itens": len(ids)} for uid, ids in por_pessoa.items()]
+            d = hoje(conn)
+            if body.manter_no_dia:
+                conn.execute("delete from distribuicao_equipe_dia where dia = %s", (d,))
+                for p in pessoas:
+                    conn.execute("insert into distribuicao_equipe_dia (dia, user_id, definido_por) values (%s, %s, %s)", (d, p["user_id"], u.id))
+            res = distribuir_por_marca(conn, pessoas, d, por=u.id, contas_visiveis=list(u.contas), conta=body.conta,
+                                       aba=body.aba, redistribuir=body.redistribuir)
             auditar(conn, origem=origem(u), entidade="fila", acao="alterar", user_id=u.id,
-                    depois={"distribuicao_automatica": resumo, "conta": body.conta, "aba": body.aba, "redistribuir": body.redistribuir})
-        return {"distribuidos": sum(x["itens"] for x in resumo), "por_pessoa": resumo, "sem_pessoa_com_acesso": sem_ninguem}
+                    depois={"distribuicao_automatica": res["por_pessoa"], "conta": body.conta, "aba": body.aba,
+                            "redistribuir": body.redistribuir, "equipe_do_dia": body.manter_no_dia})
+        return res
+
+    @r.get("/fila/equipe-do-dia")
+    def equipe_do_dia(u: UsuarioOS = Depends(exigir("fila.ver"))):
+        with db.conexao() as conn:
+            d = hoje(conn)
+            equipe = {p["user_id"]: p for p in _equipe(conn)}
+            ativos = [r["user_id"] for r in lista(conn, "select user_id::text user_id from distribuicao_equipe_dia where dia = %s", (d,))]
+            grupos = lista(conn, """select grupo, user_id::text user_id, itens from distribuicao_grupo_dia
+                                    where dia = %s order by itens desc, grupo""", (d,))
+        carga = {}
+        for g in grupos:
+            carga[g["user_id"]] = carga.get(g["user_id"], 0) + g["itens"]
+        return {"dia": d.isoformat(), "ativa": bool(ativos),
+                "pessoas": [{"user_id": x, "nome": equipe.get(x, {}).get("nome", "?"), "itens_hoje": carga.get(x, 0),
+                             "marcas": [nome_grupo(g["grupo"]) for g in grupos if g["user_id"] == x]} for x in ativos]}
+
+    @r.delete("/fila/equipe-do-dia")
+    def parar(u: UsuarioOS = Depends(exigir("fila.distribuir"))):
+        with db.conexao() as conn:
+            d = hoje(conn)
+            conn.execute("delete from distribuicao_equipe_dia where dia = %s", (d,))
+            auditar(conn, origem=origem(u), entidade="fila", acao="alterar", user_id=u.id, depois={"equipe_do_dia": "parada"})
+        return {"ativa": False}
 
     return r

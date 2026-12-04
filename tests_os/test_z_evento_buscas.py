@@ -353,3 +353,46 @@ def test_varios_vendedores(como, evento, monkeypatch):
     assert all(x["id"] != fab["id"] for x in r["contatos"])
     assert c.post("/os/eventos/T1001/solicitacoes", json={"fornecedor_id": fid, "item_ids": evento["itens"], "contato_id": 999999}).status_code == 400
     assert como("suporte").post(f"/os/fornecedores/{fid}/contatos", json={"nome": "X"}).status_code == 403
+
+
+@integ
+def test_divisao_por_marca_e_por_dia(como, monkeypatch):
+    """Mesma marca no mesmo dia vai para a mesma pessoa; item novo da marca segue o dono do dia; no dia seguinte a marca roda."""
+    su = URL.replace("os_app@", "postgres@")
+    with psycopg.connect(su, autocommit=True) as conn:
+        q = lambda s, *a: conn.execute(s, a)
+        contas = q("select contas from os_homolog.itens where numero_evento = 'T1001' limit 1").fetchone()[0]
+        prods = {}
+        for nome, fab in (("DISJ A", "ABB  teste"), ("CONT B", "abb teste"), ("MOTOR C", "WEG TESTE"), ("SEM MARCA D", None)):
+            prods[nome] = q("insert into os_homolog.produtos (nome, fabricante, nivel, assinatura) values (%s, %s, 'provavel', %s) returning id", nome, fab, 'teste-marca-' + nome).fetchone()[0]
+        novos = []
+        for i, (nome, pid) in enumerate(prods.items()):
+            novos.append(q("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, quantidade_total, unidade)
+                              values (%s, %s, %s, current_date + 5, 1, 'PC') returning id""", pid, f"M{900 + i}", contas).fetchone()[0])
+        q("delete from os_homolog.distribuicao_grupo_dia")
+    adm = como("admin")
+    eq = [p for p in adm.get("/os/equipe").json()["equipe"] if set(p["contas"]) & set(contas)][:2]
+    assert len(eq) == 2
+    r = adm.post("/os/fila/distribuir-automatico", json={"user_ids": [p["user_id"] for p in eq], "redistribuir": True})
+    assert r.status_code == 200, r.text
+    dono = lambda iid: psycopg.connect(su).execute("select responsavel_id::text from os_homolog.itens where id = %s", (iid,)).fetchone()[0]
+    assert dono(novos[0]) == dono(novos[1])  # ABB e "abb  teste" sao a mesma marca
+    dono_abb = dono(novos[0])
+    dia = adm.get("/os/fila/equipe-do-dia").json()
+    assert dia["ativa"] and any("ABB TESTE" in p["marcas"] for p in dia["pessoas"])
+    # item novo da marca, capturado depois: o robo distribui para o mesmo dono do dia
+    with psycopg.connect(su, autocommit=True) as conn:
+        extra = conn.execute("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, quantidade_total, unidade)
+                                values (%s, 'M999', %s, current_date + 5, 1, 'PC') returning id""", (prods["DISJ A"], contas)).fetchone()[0]
+    monkeypatch.setenv("OS_TAREFAS_TOKEN", "tk")
+    assert adm.post("/os/tarefas/distribuir", headers={"X-Tarefa-Token": "x"}).status_code == 401
+    assert adm.post("/os/tarefas/distribuir", headers={"X-Tarefa-Token": "tk"}).json()["distribuidos"] >= 1
+    assert dono(extra) == dono_abb
+    # dia seguinte: o mapa de hoje vira o de ontem; com a carga zerada, ABB vai para a outra pessoa
+    with psycopg.connect(su, autocommit=True) as conn:
+        conn.execute("delete from os_homolog.distribuicao_grupo_dia where dia < current_date")
+        conn.execute("update os_homolog.distribuicao_grupo_dia set dia = dia - 1")
+        conn.execute("update os_homolog.itens set responsavel_id = null where id = any(%s)", (novos + [extra],))
+    adm.post("/os/fila/distribuir-automatico", json={"user_ids": [p["user_id"] for p in eq]})
+    assert dono(novos[0]) != dono_abb and dono(novos[0]) == dono(novos[1]) == dono(extra)
+    assert adm.delete("/os/fila/equipe-do-dia").json()["ativa"] is False
