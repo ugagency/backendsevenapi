@@ -3,12 +3,12 @@
 TODAS = (
     "fila.ver", "captura.rodar", "captura.baixar", "identificacao.resolver", "fornecedor.vincular",
     "preco_compra.ver", "margem.ver", "venda.ver", "cotacao.lancar", "valor_aberto.ver", "exportar",
-    "admin.usuarios", "admin.contas", "admin.credenciais", "admin.parametros", "auditoria.ver",
+    "admin.usuarios", "admin.contas", "admin.credenciais", "admin.parametros", "auditoria.ver", "fila.distribuir",
 )
 
 _BASE = {"fila.ver", "captura.rodar", "captura.baixar", "exportar"}
 _OPERACAO = {"identificacao.resolver", "fornecedor.vincular", "preco_compra.ver", "venda.ver", "cotacao.lancar"}
-_GESTAO = {"margem.ver", "valor_aberto.ver", "auditoria.ver"}
+_GESTAO = {"margem.ver", "valor_aberto.ver", "auditoria.ver", "fila.distribuir"}
 _ADMIN = {"admin.usuarios", "admin.contas", "admin.credenciais", "admin.parametros"}
 
 PERMISSOES_POR_PERFIL = {

@@ -40,11 +40,18 @@ ULTIMA_VENDA = """
 
 class Andamento(BaseModel):
     para: str
-    motivo: Optional[str] = None
+    motivo: Optional[str] = None  # detalhe livre (obrigatorio quando a categoria e "Outro")
+    categoria: Optional[str] = None  # motivo de declinio escolhido na lista listas.motivos_declinio
 
 
-def _filtros(u, busca, uf, prefixo, conta, andamento, situacao, prazo_ate, capturado_de, sem_fornecedor=None):
+def _filtros(u, busca, uf, prefixo, conta, andamento, situacao, prazo_ate, capturado_de, sem_fornecedor=None, responsavel=None):
     cond, par = ["i.contas && %s::bigint[]"], [list(u.contas)]
+    if responsavel == "meus":
+        cond.append("i.responsavel_id = %s"); par.append(u.id)
+    elif responsavel == "sem":
+        cond.append("i.responsavel_id is null")
+    elif responsavel:
+        cond.append("i.responsavel_id::text = %s"); par.append(responsavel)
     if conta:
         if conta not in u.contas:
             raise HTTPException(status_code=403, detail="Conta nao liberada para voce.")
@@ -85,15 +92,22 @@ def _consulta(where):
     """
 
 
-def _linha_fila(u, r):
+def _linha_fila(u, r, lancamento=False):
     d = {k: r[k] for k in ("id", "numero_evento", "prazo", "unidade", "uf", "aba", "andamento", "linhas", "ocorrencias")}
     d.update(quantidade=num(r["quantidade_total"]), contas=list(r["contas"]),
              produto={"id": r["produto_id"], "nome": r["nome"], "fabricante": r["fabricante"], "referencia": r["referencia"],
                       "nivel": r["nivel"], "codigos": r.get("codigos") or []},
              fornecedores=r.get("fornecedores", 0), declinios=r.get("declinios", 0), responsavel=r.get("responsavel"),
              expirado=bool(r.get("expirado")))
+    d["responsavel_id"] = str(r["responsavel_id"]) if r.get("responsavel_id") else None
     if pode(u, "valor_aberto.ver"):
         d["valor_estimado"] = num(r["valor_estimado"])
+    if lancamento:
+        d["fornecedores_lista"] = r.get("fornecedores_lista") or []
+        c = r.get("cotacao_atual") or {}
+        d["cotacao_atual"] = {"fornecedor_id": c.get("fornecedor_id"),
+                              "preco_compra": num(c.get("preco_compra")) if pode(u, "preco_compra.ver") else None,
+                              "preco_venda": num(c.get("preco_venda")) if pode(u, "venda.ver") else None} if c else None
     return d
 
 
@@ -107,6 +121,16 @@ ENRIQUECE = """
 """
 
 
+LANCAMENTO = """
+  , (select coalesce(jsonb_agg(jsonb_build_object('id', fo.id, 'nome', fo.nome) order by fo.nome), '[]'::jsonb)
+       from produto_fornecedores pf join fornecedores fo on fo.id = pf.fornecedor_id and fo.ativo
+       where pf.produto_id = f.produto_id) fornecedores_lista
+  , (select jsonb_build_object('fornecedor_id', c.fornecedor_id, 'preco_compra', cv.preco_compra, 'preco_venda', cv.preco_venda)
+       from cotacoes c join cotacao_valores cv on cv.cotacao_id = c.id
+       where c.item_id = f.id and c.situacao <> 'substituida' order by c.versao desc limit 1) cotacao_atual
+"""
+
+
 def rotas_fila() -> APIRouter:
     r = APIRouter(prefix="/os")
 
@@ -114,6 +138,7 @@ def rotas_fila() -> APIRouter:
     def fila(aba: Optional[str] = None, busca: Optional[str] = None, uf: Optional[str] = None, prefixo: Optional[str] = None,
              conta: Optional[int] = None, andamento: Optional[str] = None, situacao: str = "abertos",
              prazo_ate: Optional[str] = None, capturado_de: Optional[str] = None, sem_fornecedor: bool = False,
+             responsavel: Optional[str] = None, lancamento: bool = False,
              ordem: str = "prazo", pagina: int = Query(1, ge=1), por_pagina: int = Query(50, ge=1, le=200),
              u: UsuarioOS = Depends(exigir("fila.ver"))):
         if aba and aba not in ABAS:
@@ -122,17 +147,18 @@ def rotas_fila() -> APIRouter:
             raise HTTPException(status_code=400, detail="Ordenacao invalida.")
         if ordem == "valor" and not pode(u, "valor_aberto.ver"):
             raise HTTPException(status_code=403, detail="Sem permissao para ordenar por valor.")
-        where, par = _filtros(u, busca, uf, prefixo, conta, andamento, situacao, prazo_ate, capturado_de, sem_fornecedor)
+        where, par = _filtros(u, busca, uf, prefixo, conta, andamento, situacao, prazo_ate, capturado_de, sem_fornecedor, responsavel)
         base = _consulta(where)
+        enriquece = ENRIQUECE.replace("  from f\n", LANCAMENTO + "  from f\n") if lancamento else ENRIQUECE
         with db.conexao() as conn:
             abas = {x["aba"]: x["n"] for x in lista(conn, base + "select aba, count(*) n from f group by aba", par)}
             filtro_aba, par2 = ("where f.aba = %s", par + [aba]) if aba else ("", list(par))
             total = sum(abas.values()) if not aba else abas.get(aba, 0)
             pagina_sql = (base + f", f2 as (select * from f {filtro_aba} order by {ORDENS[ordem]} limit %s offset %s) "
-                          + ENRIQUECE.replace("from f\n", "from f2 f\n") + f" order by {ORDENS[ordem]}")
+                          + enriquece.replace("from f\n", "from f2 f\n") + f" order by {ORDENS[ordem]}")
             rows = lista(conn, pagina_sql, par2 + [por_pagina, (pagina - 1) * por_pagina])
         return {"abas": {a: abas.get(a, 0) for a in ABAS}, "total": total, "pagina": pagina,
-                "itens": [_linha_fila(u, x) for x in rows]}
+                "itens": [_linha_fila(u, x, lancamento) for x in rows]}
 
     @r.get("/fila/cartoes")
     def cartoes(u: UsuarioOS = Depends(exigir("fila.ver"))):
@@ -143,9 +169,12 @@ def rotas_fila() -> APIRouter:
               select count(*) em_aberto,
                 count(*) filter (where prazo <= current_date + 2) encerra_48h,
                 count(*) filter (where responsavel_id = %s and andamento = 'em_cotacao') aguardando_voce,
+                count(*) filter (where responsavel_id = %s) seus_itens,
+                count(*) filter (where responsavel_id is null) sem_responsavel,
                 sum(valor_estimado) valor_estimado, count(*) filter (where valor_estimado is not null) com_valor
-              from f""", par + [u.id])
-        d = {"em_aberto": c["em_aberto"], "encerra_48h": c["encerra_48h"], "aguardando_voce": c["aguardando_voce"]}
+              from f""", par + [u.id, u.id])
+        d = {"em_aberto": c["em_aberto"], "encerra_48h": c["encerra_48h"], "aguardando_voce": c["aguardando_voce"],
+             "seus_itens": c["seus_itens"], "sem_responsavel": c["sem_responsavel"]}
         if pode(u, "valor_aberto.ver"):
             d.update(valor_estimado=num(c["valor_estimado"]), itens_com_valor=c["com_valor"])
         return d
@@ -276,15 +305,25 @@ def rotas_fila() -> APIRouter:
             if body.para in ("enviada", "ganha", "perdida"):
                 raise HTTPException(status_code=400, detail="Use o envio ou o registro de resultado da cotacao.")
             motivo = (body.motivo or "").strip()
-            if body.para == "declinada" and not motivo:
-                raise HTTPException(status_code=400, detail="Motivo obrigatorio para declinar.")
+            categoria = (body.categoria or "").strip() or None
+            if body.para == "declinada":
+                lista_motivos = um(conn, "select valor from parametros where chave = 'listas.motivos_declinio'")
+                lista_motivos = list(lista_motivos["valor"]) if lista_motivos and lista_motivos["valor"] else []
+                if lista_motivos:
+                    if categoria not in lista_motivos:
+                        raise HTTPException(status_code=400, detail="Escolha o motivo do declinio na lista.")
+                    if categoria.lower().startswith("outro") and not motivo:
+                        raise HTTPException(status_code=400, detail="Descreva o motivo quando escolher Outro.")
+                    motivo = f"{categoria}: {motivo}" if motivo else categoria
+                elif not motivo:
+                    raise HTTPException(status_code=400, detail="Motivo obrigatorio para declinar.")
             conn.execute("update itens set andamento = %s, responsavel_id = case when %s = 'em_cotacao' then %s else responsavel_id end, "
                          "atualizado_em = now() where id = %s", (body.para, body.para, u.id, item_id))
             conn.execute("insert into item_andamento (item_id, de, para, motivo, por) values (%s, %s, %s, %s, %s)",
                          (item_id, it["andamento"], body.para, motivo or None, u.id))
             if body.para == "declinada":
-                conn.execute("insert into declinados (item_id, produto_id, motivo, por) values (%s, %s, %s, %s)",
-                             (item_id, it["produto_id"], motivo, u.id))
+                conn.execute("insert into declinados (item_id, produto_id, motivo, categoria, por) values (%s, %s, %s, %s, %s)",
+                             (item_id, it["produto_id"], motivo, categoria, u.id))
             if it["andamento"] == "declinada":
                 conn.execute("select atualizar_abas(%s)", ([it["produto_id"]],))
             auditar(conn, origem=origem(u), entidade="item", entidade_id=item_id, acao="alterar", user_id=u.id,

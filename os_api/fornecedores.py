@@ -35,9 +35,19 @@ class Vinculo(BaseModel):
     origem: str = "equipe"
 
 
+class Contato(BaseModel):
+    nome: Optional[str] = None
+    email: Optional[str] = None
+    telefone: Optional[str] = None
+    cargo: Optional[str] = None
+    principal: Optional[bool] = None
+    ativo: Optional[bool] = None
+
+
 class Solicitacao(BaseModel):
     item_id: int
     fornecedor_id: int
+    contato_id: Optional[int] = None
     assunto: Optional[str] = None
     texto: Optional[str] = None
     registrar: bool = False
@@ -59,7 +69,30 @@ def _fornecedor(conn, fid):
                     where fm.fornecedor_id = f.id), '{}') marcas,
                     coalesce((select array_agg(n.nome order by n.nome) from fornecedor_nomes n where n.fornecedor_id = f.id), '{}') outros_nomes
                     from fornecedores f where f.id = %s""", (fid,))
+    if f:
+        f["contatos"] = contatos_do_fornecedor(conn, fid)
     return f
+
+
+def contatos_do_fornecedor(conn, fid, so_ativos=True):
+    return lista(conn, f"""select id, nome, email, telefone, cargo, principal, ativo from fornecedor_contatos
+                          where fornecedor_id = %s {'and ativo' if so_ativos else ''}
+                          order by principal desc, nome nulls last, id""", (fid,))
+
+
+def destinatario(conn, f, contato_id=None):
+    """Para quem vai o pedido: o vendedor escolhido, senao o contato principal, senao o cadastro do fornecedor.
+    Devolve o fornecedor com contato/email trocados e o id do contato usado."""
+    contatos = contatos_do_fornecedor(conn, f["id"])
+    if contato_id:
+        c = next((x for x in contatos if x["id"] == contato_id), None)
+        if not c:
+            raise HTTPException(status_code=400, detail="Vendedor nao encontrado neste fornecedor.")
+    else:
+        c = next((x for x in contatos if x["principal"] and x["email"]), None) or next((x for x in contatos if x["email"]), None)
+    if not c:
+        return dict(f), None, contatos
+    return dict(f) | {"contato": c["nome"], "email": c["email"]}, c["id"], contatos
 
 
 def formatos_de_valor(v):
@@ -130,7 +163,7 @@ def rascunho_email(itens, fornecedor, remetente, hoje=None):
     return assunto, "\n".join(linhas)
 
 
-def registrar_solicitacao(conn, u, itens, f, assunto, texto):
+def registrar_solicitacao(conn, u, itens, f, assunto, texto, contato_id=None):
     """Bloqueia texto com preco e grava um registro por item (o pedido aparece na ficha de cada um).
     Com o envio direto configurado, manda o e-mail na mesma transacao: se o envio falhar, nada fica registrado.
     Devolve (ids, enviado)."""
@@ -146,8 +179,8 @@ def registrar_solicitacao(conn, u, itens, f, assunto, texto):
         raise HTTPException(status_code=400, detail=f"Envio bloqueado. {motivo} Retire o valor e tente de novo.")
     sids = []
     for it, _ in itens:
-        sid = conn.execute("insert into solicitacoes_cotacao (item_id, fornecedor_id, enviada_por, assunto, texto, canal) values (%s, %s, %s, %s, %s, %s) returning id",
-                           (it["id"], f["id"], u.id, assunto, texto, "email_enviado" if enviar else "email")).fetchone()[0]
+        sid = conn.execute("insert into solicitacoes_cotacao (item_id, fornecedor_id, contato_id, enviada_por, assunto, texto, canal) values (%s, %s, %s, %s, %s, %s, %s) returning id",
+                           (it["id"], f["id"], contato_id, u.id, assunto, texto, "email_enviado" if enviar else "email")).fetchone()[0]
         auditar(conn, origem=origem(u), entidade="solicitacao_cotacao", entidade_id=sid, acao="criar", user_id=u.id,
                 depois={"item_id": it["id"], "fornecedor_id": f["id"], "itens_no_email": len(itens), "enviado_pelo_sistema": enviar})
         sids.append(sid)
@@ -202,10 +235,55 @@ def rotas_fornecedores() -> APIRouter:
                                 body.email, body.observacao)).fetchone()[0]
             if body.marcas is not None:
                 _marcas(conn, fid, body.marcas)
+            if any((x or "").strip() for x in (body.contato, body.email, body.telefone)):
+                conn.execute("insert into fornecedor_contatos (fornecedor_id, nome, email, telefone, principal) values (%s, %s, %s, %s, true)",
+                             (fid, (body.contato or "").strip() or None, (body.email or "").strip() or None, (body.telefone or "").strip() or None))
             depois = _fornecedor(conn, fid)
             auditar(conn, origem=origem(u), entidade="fornecedor", entidade_id=fid, acao="criar", user_id=u.id,
                     depois={k: depois[k] for k in CAMPOS + ("marcas",)})
         return depois
+
+    @r.post("/fornecedores/{fid}/contatos", status_code=201)
+    def novo_contato(fid: int, body: Contato, u: UsuarioOS = Depends(exigir("fornecedor.vincular"))):
+        dados = {k: (v.strip() if isinstance(v, str) else v) for k, v in body.model_dump().items()}
+        if not (dados["nome"] or dados["email"] or dados["telefone"]):
+            raise HTTPException(status_code=400, detail="Informe ao menos nome, e-mail ou telefone do vendedor.")
+        if dados["email"] and "@" not in dados["email"]:
+            raise HTTPException(status_code=400, detail="E-mail invalido.")
+        with db.conexao() as conn:
+            if not um(conn, "select 1 x from fornecedores where id = %s", (fid,)):
+                raise HTTPException(status_code=404, detail="Fornecedor nao encontrado.")
+            tem = um(conn, "select count(*) n from fornecedor_contatos where fornecedor_id = %s and ativo", (fid,))["n"]
+            principal = bool(dados["principal"]) or tem == 0
+            if principal:
+                conn.execute("update fornecedor_contatos set principal = false where fornecedor_id = %s", (fid,))
+            cid = conn.execute("""insert into fornecedor_contatos (fornecedor_id, nome, email, telefone, cargo, principal)
+                                  values (%s, %s, %s, %s, %s, %s) returning id""",
+                               (fid, dados["nome"] or None, dados["email"] or None, dados["telefone"] or None, dados["cargo"] or None,
+                                principal)).fetchone()[0]
+            auditar(conn, origem=origem(u), entidade="fornecedor", entidade_id=fid, acao="alterar", user_id=u.id,
+                    depois={"contato_criado": cid, "nome": dados["nome"], "email": dados["email"]})
+            return {"contatos": contatos_do_fornecedor(conn, fid)}
+
+    @r.patch("/contatos/{cid}")
+    def alterar_contato(cid: int, body: Contato, u: UsuarioOS = Depends(exigir("fornecedor.vincular"))):
+        dados = {k: (v.strip() if isinstance(v, str) else v) for k, v in body.model_dump(exclude_unset=True).items()}
+        if dados.get("email") and "@" not in dados["email"]:
+            raise HTTPException(status_code=400, detail="E-mail invalido.")
+        with db.conexao() as conn:
+            c = um(conn, "select * from fornecedor_contatos where id = %s", (cid,))
+            if not c:
+                raise HTTPException(status_code=404, detail="Vendedor nao encontrado.")
+            if dados.get("principal"):
+                conn.execute("update fornecedor_contatos set principal = false where fornecedor_id = %s", (c["fornecedor_id"],))
+            if dados.get("ativo") is False:
+                dados["principal"] = False
+            for k in ("nome", "email", "telefone", "cargo", "principal", "ativo"):
+                if k in dados:
+                    conn.execute(f"update fornecedor_contatos set {k} = %s where id = %s", (dados[k] if dados[k] != "" else None, cid))
+            auditar(conn, origem=origem(u), entidade="fornecedor", entidade_id=c["fornecedor_id"], acao="alterar", user_id=u.id,
+                    antes={k: c[k] for k in dados if k in c}, depois=dados | {"contato_id": cid})
+            return {"contatos": contatos_do_fornecedor(conn, c["fornecedor_id"])}
 
     @r.get("/fornecedores/{fid}")
     def detalhe(fid: int, u: UsuarioOS = Depends(exigir("fila.ver"))):
@@ -356,12 +434,13 @@ def rotas_fornecedores() -> APIRouter:
             if not f:
                 raise HTTPException(status_code=404, detail="Fornecedor nao encontrado.")
             p = um(conn, "select id, nome, descricao, fabricante, referencia from produtos where id = %s", (it["produto_id"],))
+            f, contato_id, contatos = destinatario(conn, f, body.contato_id)
             assunto, texto = rascunho_email([(it, p)], f, u.nome or u.email)
             if not body.registrar:
                 return {"assunto": assunto, "texto": texto, "para": f["email"], "registrada": False,
-                        "envio_direto": email_envio.configurado()}
+                        "envio_direto": email_envio.configurado(), "contato_id": contato_id, "contatos": contatos}
             assunto, texto = (body.assunto or assunto).strip(), (body.texto or texto).strip()
-            sids, enviado = registrar_solicitacao(conn, u, [(it, p)], f, assunto, texto)
+            sids, enviado = registrar_solicitacao(conn, u, [(it, p)], f, assunto, texto, contato_id)
         return {"id": sids[0], "assunto": assunto, "texto": texto, "para": f["email"], "registrada": True, "enviado": enviado}
 
     @r.get("/itens/{item_id}/solicitacoes")

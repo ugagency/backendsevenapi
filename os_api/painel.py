@@ -56,6 +56,22 @@ def calcular_painel(conn, u: UsuarioOS, dias: int, conta: Optional[int]):
                 "detalhe": f"{dec['declinados']} de {dec['total']} itens capturados no período. Sem quebra por categoria: a captura não traz categoria.",
                 "link": "/os?situacao=todos&andamento=declinada", "disponivel": bool(dec["total"])})
 
+    motivos = lista(conn, """select coalesce(d.categoria, 'Sem categoria (antes da lista)') motivo, count(*) itens
+                             from declinados d join itens i on i.id = d.item_id
+                             where i.contas && %(c)s::bigint[] and d.em >= now() - make_interval(days => %(d)s)
+                             group by 1 order by 2 desc""", p)
+    ind.append({"chave": "declinio_motivos", "titulo": "Declínios por motivo", "valor": sum(x["itens"] for x in motivos),
+                "tabela": motivos, "detalhe": "itens declinados no período, pelo motivo escolhido",
+                "link": "/os?situacao=todos&andamento=declinada", "disponivel": bool(motivos),
+                "motivo": None if motivos else "Nenhum declínio no período."})
+
+    por_pessoa = lista(conn, f"""select coalesce(nullif(us.nome, ''), us.email, 'Sem responsável') pessoa,
+                                    count(*) itens, count(*) filter (where i.andamento = 'em_cotacao') em_cotacao
+                                 from itens i left join usuarios us on us.user_id = i.responsavel_id
+                                 where {ab} group by 1 order by 2 desc""", p)
+    ind.append({"chave": "por_responsavel", "titulo": "Itens abertos por responsável", "valor": sum(x["itens"] for x in por_pessoa),
+                "tabela": por_pessoa, "link": "/os"})
+
     if pode(u, "valor_aberto.ver"):
         # mesma regra da fila: ultima venda no Seven OS ou, sem ela, na base historica da Seven
         v = um(conn, f"""select sum(i.quantidade_total * coalesce(uv.preco_venda, hv.preco_venda)) valor,

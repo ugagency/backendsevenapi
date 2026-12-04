@@ -8,11 +8,12 @@ from . import db
 from .acesso import UsuarioOS, exigir
 from .comum import lista, num, um
 from . import email_envio
-from .fornecedores import registrar_solicitacao, rascunho_email
+from .fornecedores import destinatario, registrar_solicitacao, rascunho_email
 
 
 class SolicitacaoEvento(BaseModel):
     fornecedor_id: int
+    contato_id: Optional[int] = None
     item_ids: List[int]
     assunto: Optional[str] = None
     texto: Optional[str] = None
@@ -93,12 +94,13 @@ def rotas_eventos() -> APIRouter:
                 raise HTTPException(status_code=404, detail="Fornecedor nao encontrado.")
             escolhidos = [(itens[x], {k: itens[x][k] for k in ("nome", "descricao", "fabricante", "referencia")}
                            | {"id": itens[x]["produto_id"]}) for x in dict.fromkeys(body.item_ids)]
+            f, contato_id, contatos = destinatario(conn, f, body.contato_id)
             assunto, texto = rascunho_email(escolhidos, f, u.nome or u.email)
             if not body.registrar:
                 return {"assunto": assunto, "texto": texto, "para": f["email"], "registrada": False,
-                        "envio_direto": email_envio.configurado()}
+                        "envio_direto": email_envio.configurado(), "contato_id": contato_id, "contatos": contatos}
             assunto, texto = (body.assunto or assunto).strip(), (body.texto or texto).strip()
-            ids, enviado = registrar_solicitacao(conn, u, escolhidos, f, assunto, texto)
+            ids, enviado = registrar_solicitacao(conn, u, escolhidos, f, assunto, texto, contato_id)
         return {"ids": ids, "assunto": assunto, "texto": texto, "para": f["email"], "registrada": True, "enviado": enviado}
 
     return r

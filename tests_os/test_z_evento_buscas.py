@@ -291,3 +291,65 @@ def test_envio_direto_do_email(como, evento, monkeypatch):
     SMTPFalso.falhar = True
     r = c.post("/os/eventos/T1001/solicitacoes", json=corpo | {"registrar": True})
     assert r.status_code == 502 and "Nada foi registrado" in r.json()["detail"] and conta() == antes
+
+
+@integ
+def test_divisao_dos_itens(como, ids):
+    adm = como("admin")
+    eq = adm.get("/os/equipe").json()["equipe"]
+    alvo = next(p for p in eq if p["user_id"] == ids["cotacao1"])
+    abertos = adm.get("/os/fila", params={"responsavel": "sem"}).json()["itens"]
+    assert abertos
+    um_item = abertos[0]["id"]
+    assert como("cotacao1").post("/os/fila/distribuir", json={"item_ids": [um_item], "user_id": alvo["user_id"]}).status_code == 403
+    adm = como("admin")  # o cliente e o mesmo; volta a ser o admin
+    r = adm.post("/os/fila/distribuir", json={"item_ids": [um_item], "user_id": alvo["user_id"]})
+    assert r.status_code == 200, r.text
+    r = r.json()
+    assert r["distribuidos"] + len(r["sem_acesso_a_filial"]) == 1
+    if r["distribuidos"]:
+        meus = como("cotacao1").get("/os/fila", params={"responsavel": "meus"}).json()["itens"]
+        assert um_item in [i["id"] for i in meus]
+        assert como("cotacao1").get("/os/fila/cartoes").json()["seus_itens"] >= 1
+    adm = como("admin")
+    auto = adm.post("/os/fila/distribuir-automatico", json={"user_ids": [p["user_id"] for p in eq]}).json()
+    assert auto["distribuidos"] >= 0 and len(auto["por_pessoa"]) == len(eq)
+    assert adm.get("/os/fila", params={"responsavel": "sem", "situacao": "abertos", "andamento": "a_cotar"}).json()["total"] == auto["sem_pessoa_com_acesso"]
+    painel = {i["chave"]: i for i in adm.get("/os/painel").json()["indicadores"]}
+    assert "por_responsavel" in painel and "declinio_motivos" in painel
+
+
+@integ
+def test_lancamento_na_fila(como, evento):
+    c = como("cotacao1")
+    fila = c.get("/os/fila", params={"lancamento": True, "busca": "T1001"}).json()["itens"]
+    it = next(i for i in fila if i["id"] == evento["itens"][0])
+    assert any(f["id"] == evento["f"] for f in it["fornecedores_lista"])
+    assert c.post(f"/os/itens/{it['id']}/cotacoes", json={"fornecedor_id": evento["f"], "preco_compra": 10, "preco_venda": 15}).status_code == 201
+    it = next(i for i in c.get("/os/fila", params={"lancamento": True, "busca": "T1001", "situacao": "todos"}).json()["itens"] if i["id"] == evento["itens"][0])
+    assert it["cotacao_atual"]["preco_compra"] == 10 and it["cotacao_atual"]["fornecedor_id"] == evento["f"]
+    assert "fornecedores_lista" not in c.get("/os/fila").json()["itens"][0]
+    sup = como("suporte").get("/os/fila", params={"lancamento": True, "busca": "T1001", "situacao": "todos"}).json()["itens"]
+    assert all((i["cotacao_atual"] or {}).get("preco_compra") is None for i in sup)  # suporte nao ve preco
+
+
+@integ
+def test_varios_vendedores(como, evento, monkeypatch):
+    c = como("cotacao1")
+    fid = evento["f"]
+    antes = c.get(f"/os/fornecedores/{fid}").json()["contatos"]
+    r = c.post(f"/os/fornecedores/{fid}/contatos", json={"nome": "Felipe", "email": "felipe@x.com", "telefone": "31 9999"}).json()
+    felipe = next(x for x in r["contatos"] if x["nome"] == "Felipe")
+    assert felipe["principal"] == (len(antes) == 0)
+    r = c.post(f"/os/fornecedores/{fid}/contatos", json={"nome": "Fabricio", "email": "fabricio@x.com", "principal": True}).json()
+    fab = next(x for x in r["contatos"] if x["nome"] == "Fabricio")
+    assert fab["principal"] and sum(1 for x in r["contatos"] if x["principal"]) == 1
+    assert c.post(f"/os/fornecedores/{fid}/contatos", json={"email": "sem-arroba"}).status_code == 400
+    d = c.post("/os/eventos/T1001/solicitacoes", json={"fornecedor_id": fid, "item_ids": evento["itens"]}).json()
+    assert d["para"] == "fabricio@x.com" and d["texto"].startswith("Ola, Fabricio,") and d["contato_id"] == fab["id"]
+    d = c.post("/os/eventos/T1001/solicitacoes", json={"fornecedor_id": fid, "item_ids": evento["itens"], "contato_id": felipe["id"]}).json()
+    assert d["para"] == "felipe@x.com" and d["texto"].startswith("Ola, Felipe,")
+    r = c.patch(f"/os/contatos/{fab['id']}", json={"ativo": False}).json()
+    assert all(x["id"] != fab["id"] for x in r["contatos"])
+    assert c.post("/os/eventos/T1001/solicitacoes", json={"fornecedor_id": fid, "item_ids": evento["itens"], "contato_id": 999999}).status_code == 400
+    assert como("suporte").post(f"/os/fornecedores/{fid}/contatos", json={"nome": "X"}).status_code == 403
