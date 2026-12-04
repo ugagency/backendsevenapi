@@ -432,3 +432,25 @@ def test_carga_base_nov2026_pseudo_fornecedor_e_data_texto():
     assert cb.nomes_fornecedor("SEMIKRON") == ["SEMIKRON"] and cb.nomes_fornecedor("FATTO/BAWEX") == ["FATTO", "BAWEX"]
     from datetime import date
     assert cb._data("25/09/26") == date(2026, 9, 25) and cb._data("31/02/26") is None
+
+
+@integ
+def test_desempenho_como_power_bi(como):
+    """Linhas a trabalhar, apresentadas ao cliente, media por dia util e status por motivo, pelo prazo no mes."""
+    from datetime import date
+    from os_api.datas import dia_util
+    su = URL.replace("os_app@", "postgres@")
+    with psycopg.connect(su, autocommit=True) as conn:
+        contas = conn.execute("select contas from os_homolog.itens where numero_evento = 'T1001' limit 1").fetchone()[0]
+        pid = conn.execute("insert into os_homolog.produtos (nome, nivel, assinatura) values ('ITEM DESEMPENHO', 'provavel', 'teste-desemp') returning id").fetchone()[0]
+        ids = [conn.execute("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, andamento, quantidade_total)
+                               values (%s, %s, %s, '2026-09-15', %s, 2) returning id""", (pid, f"D{k}", contas, a)).fetchone()[0]
+               for k, a in enumerate(["enviada", "ganha", "declinada", "a_cotar"])]
+        conn.execute("insert into os_homolog.declinados (item_id, produto_id, motivo, categoria) values (%s, %s, 'x', 'Fornecedor não respondeu')", (ids[2], pid))
+    adm = como("admin")
+    r = adm.get("/os/painel/desempenho", params={"mes": "2026-09"}).json()
+    assert r["dias_uteis"] == sum(1 for d in range(1, 31) if dia_util(date(2026, 9, d))) == 21
+    st = {x["status"]: x["linhas"] for x in r["status"]}
+    assert st["Preço apresentado ao cliente"] >= 2 and st["Fornecedor não respondeu"] >= 1
+    assert r["pct_apresentado"] == round(100 * r["apresentadas"] / r["linhas"], 2)
+    assert adm.get("/os/painel/desempenho", params={"mes": "2026-09", "pessoa": "x"}).status_code == 400

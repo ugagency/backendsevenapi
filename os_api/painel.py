@@ -1,5 +1,7 @@
 """Spec 07: painel. Cada indicador leva a lista por tras do numero (link para a fila filtrada)."""
-from typing import Optional
+import re
+from datetime import date, timedelta
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -7,6 +9,7 @@ from . import db
 from .acesso import UsuarioOS, exigir
 from .fila import DIAS_SEM_GANHO_PADRAO, DIAS_SEM_GANHO_SQL
 from .comum import lista, num, pode, um
+from .datas import dia_util
 
 MIN_RESULTADOS_PADRAO = 20  # ate a Seven definir (pendencia da Spec 07)
 
@@ -117,6 +120,49 @@ def calcular_painel(conn, u: UsuarioOS, dias: int, conta: Optional[int]):
     return ind
 
 
+APRESENTADO = "Preço apresentado ao cliente"
+EM_ANDAMENTO = "Ainda não cotado"
+
+
+def calcular_desempenho(conn, u: UsuarioOS, mes: date, pessoas: list, conta: Optional[int]) -> dict:
+    """O mesmo quadro do Power BI da Seven ("Desempenho VALE"), pelo prazo do evento no mes:
+    linhas a trabalhar, linhas apresentadas ao cliente (enviadas ao Coupa, ganhas ou perdidas), media por dia util,
+    percentual apresentado, total orcado (venda x quantidade das apresentadas) e as linhas por status/motivo."""
+    ini = mes.replace(day=1)
+    fim = (ini + timedelta(days=32)).replace(day=1)
+    contas = [conta] if conta else list(u.contas)
+    cond = ["i.contas && %(c)s::bigint[]", "i.prazo >= %(ini)s", "i.prazo < %(fim)s"]
+    p = {"c": contas, "ini": ini, "fim": fim, "pessoas": pessoas}
+    if pessoas:
+        cond.append("i.responsavel_id = any(%(pessoas)s::uuid[])")
+    w = " and ".join(cond)
+    t = um(conn, f"""
+      select count(*) linhas, count(*) filter (where i.andamento in ('enviada','ganha','perdida')) apresentadas,
+             sum(i.quantidade_total * v.preco_venda) filter (where i.andamento in ('enviada','ganha','perdida')) orcado
+      from itens i
+      left join lateral (select cv.preco_venda from cotacoes c join cotacao_valores cv on cv.cotacao_id = c.id
+                         where c.item_id = i.id and c.situacao = 'enviada' order by c.versao desc limit 1) v on true
+      where {w}""", p)
+    st = lista(conn, f"""
+      select case when i.andamento in ('enviada','ganha','perdida') then %(apr)s
+                  when i.andamento = 'declinada' then coalesce(nullif(d.categoria, ''), 'Declinada sem motivo da lista')
+                  else %(and)s end status, count(*) linhas
+      from itens i
+      left join lateral (select categoria from declinados x where x.item_id = i.id order by x.em desc limit 1) d on true
+      where {w} group by 1 order by 2 desc""", {**p, "apr": APRESENTADO, "and": EM_ANDAMENTO})
+    hoje = date.today()
+    ultimo = min(fim - timedelta(days=1), hoje) if ini <= hoje else None
+    uteis = sum(1 for k in range(((ultimo - ini).days + 1) if ultimo else 0) if dia_util(ini + timedelta(days=k)))
+    linhas, apr = t["linhas"] or 0, t["apresentadas"] or 0
+    res = {"mes": ini.strftime("%Y-%m"), "linhas": linhas, "apresentadas": apr, "dias_uteis": uteis,
+           "media_dia": round(apr / uteis, 2) if uteis else None,
+           "pct_apresentado": round(100.0 * apr / linhas, 2) if linhas else None, "status": st,
+           "base": "prazo do evento no mês" + (", só os itens das pessoas escolhidas" if pessoas else "")}
+    if pode(u, "venda.ver"):
+        res["total_orcado"] = num(t["orcado"]) or 0.0
+    return res
+
+
 def rotas_painel() -> APIRouter:
     r = APIRouter(prefix="/os")
 
@@ -126,5 +172,20 @@ def rotas_painel() -> APIRouter:
             raise HTTPException(status_code=403, detail="Conta nao liberada para voce.")
         with db.conexao() as conn:
             return {"dias": dias, "conta": conta, "indicadores": calcular_painel(conn, u, dias, conta)}
+
+    @r.get("/painel/desempenho")
+    def desempenho(mes: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$"), pessoa: List[str] = Query(default=[]),
+                   conta: Optional[int] = None, u: UsuarioOS = Depends(exigir("fila.ver"))):
+        if conta and conta not in u.contas:
+            raise HTTPException(status_code=403, detail="Conta nao liberada para voce.")
+        m = date(int(mes[:4]), int(mes[5:]), 1) if mes else date.today().replace(day=1)
+        with db.conexao() as conn:
+            meses = [x["m"] for x in lista(conn, """select distinct to_char(prazo, 'YYYY-MM') m from itens
+                                                   where prazo is not null and contas && %s::bigint[] order by 1 desc limit 24""",
+                                           (list(u.contas),))]
+            pessoas = [x for x in pessoa if x]
+            if any(not re.fullmatch(r"[0-9a-fA-F-]{36}", x) for x in pessoas):
+                raise HTTPException(status_code=400, detail="Pessoa invalida.")
+            return {**calcular_desempenho(conn, u, m, pessoas, conta), "meses": meses}
 
     return r
