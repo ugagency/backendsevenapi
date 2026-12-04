@@ -56,11 +56,18 @@ def _percentual(v):
     return v
 
 
+def _dias_sem_ganho(v):
+    if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 180:
+        raise ValueError("resultado.dias_sem_ganho: numero inteiro de dias entre 1 e 180.")
+    return v
+
+
 PARAMETROS = {
     "robo.agenda": _agenda,
     "alertas.divergencia_pct": _percentual,
     "listas.motivos_declinio": lambda v: _lista_texto(v, "listas.motivos_declinio"),
     "listas.categorias": lambda v: _lista_texto(v, "listas.categorias"),
+    "resultado.dias_sem_ganho": _dias_sem_ganho,
 }
 
 

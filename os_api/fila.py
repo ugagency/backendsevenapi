@@ -44,6 +44,13 @@ class Andamento(BaseModel):
     categoria: Optional[str] = None  # motivo de declinio escolhido na lista listas.motivos_declinio
 
 
+# O Coupa so avisa quando a Seven ganha. Cotada sem pedido ate N dias depois do encerramento conta como nao ganha
+# (so nos indicadores e na etiqueta; o item continua 'enviada' e pode virar ganha se o pedido chegar depois).
+DIAS_SEM_GANHO_PADRAO = 15
+DIAS_SEM_GANHO_SQL = f"coalesce((select (valor #>> '{{}}')::int from parametros where chave = 'resultado.dias_sem_ganho'), {DIAS_SEM_GANHO_PADRAO})"
+SEM_PEDIDO_SQL = f"(i.andamento = 'enviada' and i.prazo < current_date - {DIAS_SEM_GANHO_SQL})"
+
+
 def _filtros(u, busca, uf, prefixo, conta, andamento, situacao, prazo_ate, capturado_de, sem_fornecedor=None, responsavel=None):
     cond, par = ["i.contas && %s::bigint[]"], [list(u.contas)]
     if responsavel == "meus":
@@ -60,7 +67,11 @@ def _filtros(u, busca, uf, prefixo, conta, andamento, situacao, prazo_ate, captu
         cond.append("i.andamento in ('a_cotar','em_cotacao') and (i.prazo is null or i.prazo >= current_date)")
     elif situacao == "expirados":
         cond.append("i.andamento in ('a_cotar','em_cotacao') and i.prazo < current_date")
-    if andamento:
+    if andamento == "sem_pedido":
+        cond.append(SEM_PEDIDO_SQL)
+    elif andamento == "aguardando_pedido":
+        cond.append(f"i.andamento = 'enviada' and not {SEM_PEDIDO_SQL}")
+    elif andamento:
         cond.append("i.andamento = %s"); par.append(andamento)
     if uf:
         cond.append("i.uf = %s"); par.append(uf.upper())
@@ -84,7 +95,7 @@ def _consulta(where):
     return f"""
     with f as (
       select i.id, i.numero_evento, i.prazo, i.quantidade_total, i.unidade, i.uf, i.aba, i.andamento, i.contas, i.linhas,
-             i.capturado_em, i.responsavel_id, p.id produto_id, p.nome, p.fabricante, p.referencia, p.nivel, p.prefixo,
+             i.capturado_em, i.responsavel_id, {SEM_PEDIDO_SQL} sem_pedido, p.id produto_id, p.nome, p.fabricante, p.referencia, p.nivel, p.prefixo,
              (select count(*) from itens x where x.produto_id = p.id) ocorrencias,
              i.quantidade_total * coalesce(uv.preco_venda, hv.preco_venda) valor_estimado
       from itens i join produtos p on p.id = i.produto_id {ULTIMA_VENDA}
@@ -98,7 +109,7 @@ def _linha_fila(u, r, lancamento=False):
              produto={"id": r["produto_id"], "nome": r["nome"], "fabricante": r["fabricante"], "referencia": r["referencia"],
                       "nivel": r["nivel"], "codigos": r.get("codigos") or []},
              fornecedores=r.get("fornecedores", 0), declinios=r.get("declinios", 0), responsavel=r.get("responsavel"),
-             expirado=bool(r.get("expirado")))
+             expirado=bool(r.get("expirado")), sem_pedido=bool(r.get("sem_pedido")))
     d["responsavel_id"] = str(r["responsavel_id"]) if r.get("responsavel_id") else None
     if pode(u, "valor_aberto.ver"):
         d["valor_estimado"] = num(r["valor_estimado"])
@@ -218,7 +229,8 @@ def rotas_fila() -> APIRouter:
     @r.get("/itens/{item_id}")
     def ficha(item_id: int, u: UsuarioOS = Depends(exigir("fila.ver"))):
         with db.conexao() as conn:
-            it = um(conn, """select i.*, (i.prazo < current_date and i.andamento in ('a_cotar','em_cotacao')) expirado,
+            it = um(conn, f"""select i.*, (i.prazo < current_date and i.andamento in ('a_cotar','em_cotacao')) expirado, {SEM_PEDIDO_SQL} sem_pedido,
+                                 {DIAS_SEM_GANHO_SQL} dias_sem_ganho,
                              (select coalesce(nullif(us.nome, ''), us.email) from usuarios us where us.user_id = i.responsavel_id) responsavel
                              from itens i where i.id = %s""", (item_id,))
             if not it:
@@ -286,7 +298,7 @@ def rotas_fila() -> APIRouter:
         for l in linhas:
             l["quantidade"] = num(l["quantidade"])
         item = {k: it[k] for k in ("id", "numero_evento", "prazo", "unidade", "uf", "aba", "andamento", "linhas", "capturado_em",
-                                   "responsavel", "expirado")}
+                                   "responsavel", "expirado", "sem_pedido", "dias_sem_ganho")}
         item["quantidade"] = num(it["quantidade_total"])
         return {"item": item, "produto": p, "codigos": codigos, "contas": contas, "linhas": linhas, "ocorrencias": ocorrencias,
                 "anteriores": anteriores, "historico_importado": importado, "declinios": declinios, "andamentos": andamentos,

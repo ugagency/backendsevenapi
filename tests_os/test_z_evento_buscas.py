@@ -396,3 +396,29 @@ def test_divisao_por_marca_e_por_dia(como, monkeypatch):
     adm.post("/os/fila/distribuir-automatico", json={"user_ids": [p["user_id"] for p in eq]})
     assert dono(novos[0]) != dono_abb and dono(novos[0]) == dono(novos[1]) == dono(extra)
     assert adm.delete("/os/fila/equipe-do-dia").json()["ativa"] is False
+
+
+@integ
+def test_cotada_sem_pedido_e_taxa_de_vitoria(como):
+    """O Coupa so avisa ganho: cotada sem pedido N dias depois do encerramento conta como nao ganha; ganho pode ser desfeito."""
+    su = URL.replace("os_app@", "postgres@")
+    with psycopg.connect(su, autocommit=True) as conn:
+        contas = conn.execute("select contas from os_homolog.itens where numero_evento = 'T1001' limit 1").fetchone()[0]
+        pid = conn.execute("insert into os_homolog.produtos (nome, nivel, assinatura) values ('ITEM RESULTADO', 'provavel', 'teste-resultado') returning id").fetchone()[0]
+        velho, novo = [conn.execute("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, andamento)
+                                       values (%s, %s, %s, current_date - %s, 'enviada') returning id""", (pid, ev, contas, d)).fetchone()[0]
+                       for ev, d in (("R1", 40), ("R2", 3))]
+    adm = como("admin")
+    assert adm.put("/os/admin/parametros/resultado.dias_sem_ganho", json={"valor": 0}).status_code == 400
+    assert adm.put("/os/admin/parametros/resultado.dias_sem_ganho", json={"valor": 20}).status_code == 200
+    assert adm.get(f"/os/itens/{velho}").json()["item"]["sem_pedido"] is True
+    assert adm.get(f"/os/itens/{novo}").json()["item"]["sem_pedido"] is False
+    sem = [i["id"] for i in adm.get("/os/fila", params={"situacao": "todos", "andamento": "sem_pedido", "busca": "ITEM RESULTADO"}).json()["itens"]]
+    aguard = [i["id"] for i in adm.get("/os/fila", params={"situacao": "todos", "andamento": "aguardando_pedido", "busca": "ITEM RESULTADO"}).json()["itens"]]
+    assert sem == [velho] and aguard == [novo]
+    vit = lambda: {i["chave"]: i for i in adm.get("/os/painel").json()["indicadores"]}["vitoria"]["detalhe"]
+    antes = vit()
+    assert adm.post(f"/os/itens/{velho}/resultado", json={"resultado": "ganha", "pedido_venda": "PO-9"}).json()["andamento"] == "ganha"
+    assert vit() != antes and "20 dias" in vit()
+    assert adm.post(f"/os/itens/{velho}/resultado", json={"resultado": "cotada"}).json()["andamento"] == "enviada"
+    assert vit() == antes

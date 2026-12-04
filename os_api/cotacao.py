@@ -181,8 +181,10 @@ def rotas_cotacao() -> APIRouter:
 
     @r.post("/itens/{item_id}/resultado")
     def resultado(item_id: int, body: Resultado, u: UsuarioOS = Depends(exigir("cotacao.lancar"))):
-        if body.resultado not in ("ganha", "perdida"):
-            raise HTTPException(status_code=400, detail="Resultado: ganha ou perdida.")
+        # O Coupa so avisa ganho: o normal e marcar 'ganha'. 'cotada' desfaz um ganho marcado por engano.
+        # 'perdida' fica so para quando a Seven souber do resultado por outro meio.
+        if body.resultado not in ("ganha", "perdida", "cotada"):
+            raise HTTPException(status_code=400, detail="Resultado: ganha, perdida ou cotada (desfazer).")
         with db.conexao() as conn:
             it = um(conn, "select id, andamento, contas from itens where id = %s for update", (item_id,))
             if not it:
@@ -190,6 +192,14 @@ def rotas_cotacao() -> APIRouter:
             exigir_conta(u, it["contas"])
             if it["andamento"] not in ("enviada", "ganha", "perdida"):
                 raise HTTPException(status_code=400, detail="So item enviado no Coupa recebe resultado.")
+            if body.resultado == "cotada":
+                conn.execute("delete from resultados where item_id = %s", (item_id,))
+                conn.execute("update itens set andamento = 'enviada', atualizado_em = now() where id = %s", (item_id,))
+                if it["andamento"] != "enviada":
+                    conn.execute("insert into item_andamento (item_id, de, para, por) values (%s, %s, 'enviada', %s)", (item_id, it["andamento"], u.id))
+                auditar(conn, origem=origem(u), entidade="item", entidade_id=item_id, acao="alterar", user_id=u.id,
+                        antes={"andamento": it["andamento"]}, depois={"andamento": "enviada", "resultado": "desfeito"})
+                return {"id": item_id, "andamento": "enviada"}
             c = um(conn, "select id from cotacoes where item_id = %s and situacao = 'enviada' order by versao desc limit 1", (item_id,))
             conn.execute("""insert into resultados (item_id, cotacao_id, resultado, pedido_venda, registrado_por) values (%s, %s, %s, %s, %s)
                             on conflict (item_id) do update set resultado = excluded.resultado, pedido_venda = excluded.pedido_venda,

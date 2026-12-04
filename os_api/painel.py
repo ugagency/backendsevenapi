@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from . import db
 from .acesso import UsuarioOS, exigir
+from .fila import DIAS_SEM_GANHO_PADRAO, DIAS_SEM_GANHO_SQL
 from .comum import lista, num, pode, um
 
 MIN_RESULTADOS_PADRAO = 20  # ate a Seven definir (pendencia da Spec 07)
@@ -100,12 +101,17 @@ def calcular_painel(conn, u: UsuarioOS, dias: int, conta: Optional[int]):
                     "tabela": d, "link": "/os?situacao=todos&andamento=em_cotacao"})
         minimo = um(conn, "select valor from parametros where chave = 'painel.min_resultados'")
         minimo = int(minimo["valor"]) if minimo else MIN_RESULTADOS_PADRAO
-        rs = um(conn, """select count(*) n, count(*) filter (where r.resultado = 'ganha') ganhas from resultados r join itens i on i.id = r.item_id
-                         where i.contas && %(c)s::bigint[]""", p)
+        # O Coupa so avisa ganho: a base sao os itens cotados cujo evento encerrou ha mais de N dias (sem pedido ate la
+        # conta como nao ganho) e os ganhos ja registrados. Cotacao recente sem pedido ainda nao entra na conta.
+        rs = um(conn, f"""select count(*) n, count(*) filter (where i.andamento = 'ganha') ganhas, max({DIAS_SEM_GANHO_SQL}) dias
+                          from itens i where i.contas && %(c)s::bigint[] and i.andamento in ('enviada', 'ganha', 'perdida')
+                            and (i.andamento = 'ganha' or i.prazo < current_date - {DIAS_SEM_GANHO_SQL})""", p)
+        dias = rs["dias"] or DIAS_SEM_GANHO_PADRAO
         ok = rs["n"] >= minimo
         ind.append({"chave": "vitoria", "titulo": "Taxa de vitória", "valor": round(100.0 * rs["ganhas"] / rs["n"], 1) if ok else None,
-                    "unidade": "%", "restrito": True, "detalhe": f"{rs['ganhas']} ganhas em {rs['n']} com resultado",
-                    "disponivel": ok, "motivo": None if ok else f"Há {rs['n']} resultado(s) registrado(s) e o mínimo é {minimo}."})
+                    "unidade": "%", "restrito": True,
+                    "detalhe": f"{rs['ganhas']} ganhas em {rs['n']} cotadas (sem pedido {dias} dias depois do encerramento conta como não ganha)",
+                    "disponivel": ok, "motivo": None if ok else f"Há {rs['n']} cotação(ões) com resultado conhecido e o mínimo é {minimo}."})
     for i in ind:
         i.setdefault("disponivel", True)
     return ind
