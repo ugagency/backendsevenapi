@@ -480,3 +480,5 @@ def test_modo_tv_por_cotador_e_alertas(como):
     assert r["hoje"]["encerra_hoje"] >= 2 and r["hoje"]["sem_responsavel"] >= 1
     textos = " | ".join(a["texto"] for a in r["alertas"])
     assert "encerram hoje" in textos and "sem responsável" in textos and "abaixo da meta de 99" in textos
+    assert len(eu["semana"]) == 5 and len(eu["encerram"]) >= 2 and len(r["hoje"]["por_hora"]) == 12
+    assert "serie_dias" in r["mes"] and "ganhas" in r["mes"]

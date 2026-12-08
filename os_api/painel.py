@@ -209,14 +209,10 @@ def calcular_tv(conn, u: UsuarioOS, conta: Optional[int]) -> dict:
       from usuarios u left join mes m on m.uid = u.user_id left join aberto a on a.uid = u.user_id left join dia d on d.uid = u.user_id
       where u.ativo and (m.uid is not null or a.uid is not null or d.uid is not null)
       order by coalesce(m.apresentadas, 0) desc, 2""", p)
-    marcas = {}
-    for g in lista(conn, "select grupo, user_id::text user_id, itens from distribuicao_grupo_dia where dia = %s order by itens desc", (hoje_,)):
-        marcas.setdefault(g["user_id"], []).append(nome_grupo(g["grupo"]))
     uteis = equipe["dias_uteis"]
     for x in pessoas:
         x["pct_apresentado"] = round(100.0 * x["apresentadas"] / x["linhas"], 2) if x["linhas"] else None
         x["media_dia"] = round(x["apresentadas"] / uteis, 2) if uteis else None
-        x["marcas_hoje"] = marcas.get(x["user_id"], [])[:6]
     d = um(conn, f"""select
         (select count(*) from linhas_evento where conta_id = any(%(c)s) and (capturado_em at time zone 'America/Sao_Paulo')::date = %(hoje)s) capturados,
         (select max(capturado_em) from linhas_evento where conta_id = any(%(c)s)) ultima_captura,
@@ -251,6 +247,53 @@ def calcular_tv(conn, u: UsuarioOS, conta: Optional[int]) -> dict:
         parado = (now_utc() - d["ultima_captura"]).total_seconds() / 60
         if parado > m["minutos_sem_captura_max"]:
             alerta(f"Robô sem capturar há {int(parado)} minutos")
+    # series para os graficos do modo TV
+    ids = [x["user_id"] for x in pessoas]
+    serie = lista(conn, """select (a.em at time zone 'America/Sao_Paulo')::date dia, a.por::text uid, count(distinct a.item_id) n
+                           from item_andamento a join itens i on i.id = a.item_id
+                           where i.contas && %(c)s::bigint[] and a.para = 'enviada'
+                             and (a.em at time zone 'America/Sao_Paulo')::date >= %(ini)s
+                             and (a.em at time zone 'America/Sao_Paulo')::date <= %(hoje)s group by 1, 2""", p)
+    por_dia, por_pessoa_dia = {}, {}
+    for r in serie:
+        por_dia[r["dia"]] = por_dia.get(r["dia"], 0) + r["n"]
+        por_pessoa_dia.setdefault(r["uid"], {})[r["dia"]] = r["n"]
+    dias_mes = [ini_d for ini_d in (mes + timedelta(days=k) for k in range((hoje_ - mes).days + 1)) if dia_util(ini_d)]
+    equipe["serie_dias"] = [{"dia": x.isoformat(), "n": por_dia.get(x, 0)} for x in dias_mes]
+    equipe["ganhas"] = um(conn, """select count(*) n from itens i where i.contas && %(c)s::bigint[] and i.andamento = 'ganha'
+                                   and i.prazo >= %(ini)s and i.prazo < %(fim)s""", p)["n"]
+    seg = hoje_ - timedelta(days=hoje_.weekday())
+    semana = [seg + timedelta(days=k) for k in range(5)]
+    horas = lista(conn, """select extract(hour from capturado_em at time zone 'America/Sao_Paulo')::int h, count(*) n from linhas_evento
+                           where conta_id = any(%(c)s) and (capturado_em at time zone 'America/Sao_Paulo')::date = %(hoje)s group by 1""", p)
+    horas_apr = lista(conn, """select extract(hour from a.em at time zone 'America/Sao_Paulo')::int h, count(distinct a.item_id) n
+                               from item_andamento a join itens i on i.id = a.item_id
+                               where i.contas && %(c)s::bigint[] and a.para = 'enviada'
+                                 and (a.em at time zone 'America/Sao_Paulo')::date = %(hoje)s group by 1""", p)
+    hc, ha = {r["h"]: r["n"] for r in horas}, {r["h"]: r["n"] for r in horas_apr}
+    d["por_hora"] = [{"h": h, "capturados": hc.get(h, 0), "apresentadas": ha.get(h, 0)} for h in range(7, 19)]
+    if ids:
+        encerram = lista(conn, """select * from (
+            select i.responsavel_id::text uid, i.id, p.nome produto, p.fabricante, i.numero_evento, i.prazo,
+                   row_number() over (partition by i.responsavel_id order by i.prazo, i.id) k
+            from itens i join produtos p on p.id = i.produto_id
+            where i.contas && %(c)s::bigint[] and i.andamento in ('a_cotar','em_cotacao') and i.prazo >= %(hoje)s
+              and i.responsavel_id = any(%(ids)s::uuid[])) x where k <= 7 order by uid, k""", {**p, "ids": ids})
+        motivos = lista(conn, """select i.responsavel_id::text uid, coalesce(nullif(dc.categoria, ''), 'Sem motivo da lista') motivo, count(*) n
+            from itens i left join lateral (select categoria from declinados x where x.item_id = i.id order by x.em desc limit 1) dc on true
+            where i.contas && %(c)s::bigint[] and i.andamento = 'declinada' and i.prazo >= %(ini)s and i.prazo < %(fim)s
+              and i.responsavel_id = any(%(ids)s::uuid[]) group by 1, 2 order by 3 desc""", {**p, "ids": ids})
+        marcas_n = lista(conn, "select user_id::text uid, grupo, itens from distribuicao_grupo_dia where dia = %s order by itens desc", (hoje_,))
+    else:
+        encerram = motivos = marcas_n = []
+    for x in pessoas:
+        pd = por_pessoa_dia.get(x["user_id"], {})
+        x["semana"] = [{"dia": dd.isoformat(), "n": pd.get(dd, 0), "futuro": dd > hoje_} for dd in semana]
+        x["encerram"] = [{"produto": e["produto"], "fabricante": e["fabricante"], "evento": e["numero_evento"], "prazo": e["prazo"].isoformat()}
+                         for e in encerram if e["uid"] == x["user_id"]]
+        x["motivos"] = [{"motivo": m_["motivo"], "n": m_["n"]} for m_ in motivos if m_["uid"] == x["user_id"]]
+        x["marcas_hoje"] = [{"marca": nome_grupo(g["grupo"]), "n": g["itens"]} for g in marcas_n if g["uid"] == x["user_id"]][:8]
+        x["ranking"] = pessoas.index(x) + 1
     return {"agora": agora.isoformat(timespec="minutes"), "mes": equipe, "hoje": d, "pessoas": pessoas,
             "alertas": alertas, "metas": metas}
 
