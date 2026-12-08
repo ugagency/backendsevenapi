@@ -10,6 +10,13 @@ from .acesso import UsuarioOS, exigir
 from .fila import DIAS_SEM_GANHO_PADRAO, DIAS_SEM_GANHO_SQL
 from .comum import lista, num, pode, um
 from .datas import dia_util
+from .distribuicao import nome_grupo
+from .validacao import METAS_TV_PADRAO
+
+
+def now_utc():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
 
 MIN_RESULTADOS_PADRAO = 20  # ate a Seven definir (pendencia da Spec 07)
 
@@ -163,6 +170,91 @@ def calcular_desempenho(conn, u: UsuarioOS, mes: date, pessoas: list, conta: Opt
     return res
 
 
+def _metas_tv(conn) -> dict:
+    r = um(conn, "select valor from parametros where chave = 'tv.metas'")
+    return {**METAS_TV_PADRAO, **((r or {}).get("valor") or {})}
+
+
+def calcular_tv(conn, u: UsuarioOS, conta: Optional[int]) -> dict:
+    """Tudo o que o modo TV mostra, numa chamada: o quadro do mes (como o Power BI), o dia de hoje,
+    os numeros de cada cotador (para os slides que passam entre eles) e os alertas pelas metas do Admin."""
+    agora = um(conn, "select now() at time zone 'America/Sao_Paulo' t")["t"]
+    hoje_ = agora.date()
+    mes = hoje_.replace(day=1)
+    equipe = calcular_desempenho(conn, u, mes, [], conta)
+    contas = [conta] if conta else list(u.contas)
+    p = {"c": contas, "ini": mes, "fim": (mes + timedelta(days=32)).replace(day=1), "hoje": hoje_}
+    APR = "('enviada','ganha','perdida')"
+    pessoas = lista(conn, f"""
+      with mes as (
+        select i.responsavel_id uid, count(*) linhas,
+               count(*) filter (where i.andamento in {APR}) apresentadas,
+               count(*) filter (where i.andamento = 'declinada') declinadas
+        from itens i where i.contas && %(c)s::bigint[] and i.prazo >= %(ini)s and i.prazo < %(fim)s
+          and i.responsavel_id is not null group by 1),
+      aberto as (
+        select i.responsavel_id uid, count(*) abertos, count(*) filter (where i.prazo = %(hoje)s) encerra_hoje
+        from itens i where i.contas && %(c)s::bigint[] and i.andamento in ('a_cotar','em_cotacao')
+          and (i.prazo is null or i.prazo >= %(hoje)s) and i.responsavel_id is not null group by 1),
+      dia as (
+        select a.por uid, count(distinct a.item_id) filter (where a.para = 'enviada') apresentadas_hoje,
+               count(distinct a.item_id) filter (where a.para = 'declinada') declinadas_hoje
+        from item_andamento a join itens i on i.id = a.item_id
+        where i.contas && %(c)s::bigint[] and (a.em at time zone 'America/Sao_Paulo')::date = %(hoje)s and a.por is not null
+        group by 1)
+      select u.user_id::text user_id, coalesce(nullif(u.nome, ''), u.email) nome,
+             coalesce(m.linhas, 0) linhas, coalesce(m.apresentadas, 0) apresentadas, coalesce(m.declinadas, 0) declinadas,
+             coalesce(a.abertos, 0) abertos, coalesce(a.encerra_hoje, 0) encerra_hoje,
+             coalesce(d.apresentadas_hoje, 0) apresentadas_hoje, coalesce(d.declinadas_hoje, 0) declinadas_hoje
+      from usuarios u left join mes m on m.uid = u.user_id left join aberto a on a.uid = u.user_id left join dia d on d.uid = u.user_id
+      where u.ativo and (m.uid is not null or a.uid is not null or d.uid is not null)
+      order by coalesce(m.apresentadas, 0) desc, 2""", p)
+    marcas = {}
+    for g in lista(conn, "select grupo, user_id::text user_id, itens from distribuicao_grupo_dia where dia = %s order by itens desc", (hoje_,)):
+        marcas.setdefault(g["user_id"], []).append(nome_grupo(g["grupo"]))
+    uteis = equipe["dias_uteis"]
+    for x in pessoas:
+        x["pct_apresentado"] = round(100.0 * x["apresentadas"] / x["linhas"], 2) if x["linhas"] else None
+        x["media_dia"] = round(x["apresentadas"] / uteis, 2) if uteis else None
+        x["marcas_hoje"] = marcas.get(x["user_id"], [])[:6]
+    d = um(conn, f"""select
+        (select count(*) from linhas_evento where conta_id = any(%(c)s) and (capturado_em at time zone 'America/Sao_Paulo')::date = %(hoje)s) capturados,
+        (select max(capturado_em) from linhas_evento where conta_id = any(%(c)s)) ultima_captura,
+        (select count(distinct a.item_id) from item_andamento a join itens i on i.id = a.item_id
+          where i.contas && %(c)s::bigint[] and a.para = 'enviada' and (a.em at time zone 'America/Sao_Paulo')::date = %(hoje)s) apresentadas,
+        (select count(*) from itens i where i.contas && %(c)s::bigint[] and i.andamento in ('a_cotar','em_cotacao') and i.prazo = %(hoje)s) encerra_hoje,
+        (select count(*) from itens i where i.contas && %(c)s::bigint[] and i.andamento = 'a_cotar' and i.responsavel_id is null
+           and (i.prazo is null or i.prazo >= %(hoje)s)) sem_responsavel""", p)
+    metas = _metas_tv(conn)
+    alertas = []
+    def alerta(texto, grave=True):
+        alertas.append({"texto": texto, "grave": grave})
+    m = metas
+    if m.get("encerra_hoje_max") is not None and d["encerra_hoje"] > m["encerra_hoje_max"]:
+        alerta(f"{d['encerra_hoje']} item(ns) a cotar encerram hoje")
+    if m.get("sem_responsavel_max") is not None and d["sem_responsavel"] > m["sem_responsavel_max"]:
+        alerta(f"{d['sem_responsavel']} item(ns) a cotar sem responsável", grave=False)
+    if m.get("pct_apresentado_min") is not None and equipe["pct_apresentado"] is not None and equipe["pct_apresentado"] < m["pct_apresentado_min"]:
+        alerta(f"Apresentado ao cliente em {equipe['pct_apresentado']:.1f}%, abaixo da meta de {m['pct_apresentado_min']}%")
+    if m.get("declinio_max_pct") is not None and equipe["linhas"]:
+        dec = sum(s["linhas"] for s in equipe["status"] if s["status"] not in (APRESENTADO, EM_ANDAMENTO))
+        pct = 100.0 * dec / equipe["linhas"]
+        if pct > m["declinio_max_pct"]:
+            alerta(f"Declínio em {pct:.1f}% no mês, acima do limite de {m['declinio_max_pct']}%", grave=False)
+    if m.get("apresentadas_dia_pessoa_min") is not None:
+        abaixo = [x["nome"] for x in pessoas if x["linhas"] and x["media_dia"] is not None and x["media_dia"] < m["apresentadas_dia_pessoa_min"]]
+        if abaixo:
+            alerta(f"Abaixo de {m['apresentadas_dia_pessoa_min']} apresentadas por dia útil: {', '.join(abaixo)}", grave=False)
+    if m.get("apresentadas_hoje_min") is not None and agora.hour >= 16 and d["apresentadas"] < m["apresentadas_hoje_min"]:
+        alerta(f"{d['apresentadas']} linha(s) apresentadas hoje, meta de {m['apresentadas_hoje_min']}")
+    if m.get("minutos_sem_captura_max") is not None and dia_util(hoje_) and 7 <= agora.hour < 19 and d["ultima_captura"]:
+        parado = (now_utc() - d["ultima_captura"]).total_seconds() / 60
+        if parado > m["minutos_sem_captura_max"]:
+            alerta(f"Robô sem capturar há {int(parado)} minutos")
+    return {"agora": agora.isoformat(timespec="minutes"), "mes": equipe, "hoje": d, "pessoas": pessoas,
+            "alertas": alertas, "metas": metas}
+
+
 def rotas_painel() -> APIRouter:
     r = APIRouter(prefix="/os")
 
@@ -172,6 +264,13 @@ def rotas_painel() -> APIRouter:
             raise HTTPException(status_code=403, detail="Conta nao liberada para voce.")
         with db.conexao() as conn:
             return {"dias": dias, "conta": conta, "indicadores": calcular_painel(conn, u, dias, conta)}
+
+    @r.get("/painel/tv")
+    def tv(conta: Optional[int] = None, u: UsuarioOS = Depends(exigir("fila.ver"))):
+        if conta and conta not in u.contas:
+            raise HTTPException(status_code=403, detail="Conta nao liberada para voce.")
+        with db.conexao() as conn:
+            return calcular_tv(conn, u, conta)
 
     @r.get("/painel/desempenho")
     def desempenho(mes: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$"), pessoa: List[str] = Query(default=[]),

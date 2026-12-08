@@ -62,12 +62,38 @@ def _dias_sem_ganho(v):
     return v
 
 
+# Metas do modo TV do painel: cada uma vazia (null) = sem alerta. Faixas para pegar erro de digitacao.
+METAS_TV = {
+    "pct_apresentado_min": (0, 100),          # % de linhas apresentadas ao cliente no mes
+    "apresentadas_dia_pessoa_min": (0, 1000),  # linhas apresentadas por pessoa por dia util, no mes
+    "apresentadas_hoje_min": (0, 10000),       # linhas apresentadas hoje pela equipe (avisa a partir das 16h)
+    "declinio_max_pct": (0, 100),              # % de linhas declinadas no mes
+    "encerra_hoje_max": (0, 10000),            # itens ainda a cotar que encerram hoje
+    "sem_responsavel_max": (0, 10000),         # itens a cotar sem responsavel
+    "minutos_sem_captura_max": (5, 1440),      # robo sem capturar, em dia util das 7h as 19h
+}
+METAS_TV_PADRAO = {k: None for k in METAS_TV} | {"encerra_hoje_max": 0, "sem_responsavel_max": 0}
+
+
+def _metas_tv(v):
+    if not isinstance(v, dict) or set(v) - set(METAS_TV):
+        raise ValueError("tv.metas: objeto com as chaves " + ", ".join(METAS_TV) + ".")
+    out = {}
+    for k, (lo, hi) in METAS_TV.items():
+        x = v.get(k)
+        if x is not None and (isinstance(x, bool) or not isinstance(x, (int, float)) or not lo <= x <= hi):
+            raise ValueError(f"tv.metas.{k}: numero entre {lo} e {hi}, ou vazio para nao avisar.")
+        out[k] = x
+    return out
+
+
 PARAMETROS = {
     "robo.agenda": _agenda,
     "alertas.divergencia_pct": _percentual,
     "listas.motivos_declinio": lambda v: _lista_texto(v, "listas.motivos_declinio"),
     "listas.categorias": lambda v: _lista_texto(v, "listas.categorias"),
     "resultado.dias_sem_ganho": _dias_sem_ganho,
+    "tv.metas": _metas_tv,
 }
 
 

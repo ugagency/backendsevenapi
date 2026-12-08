@@ -454,3 +454,29 @@ def test_desempenho_como_power_bi(como):
     assert st["Preço apresentado ao cliente"] >= 2 and st["Fornecedor não respondeu"] >= 1
     assert r["pct_apresentado"] == round(100 * r["apresentadas"] / r["linhas"], 2)
     assert adm.get("/os/painel/desempenho", params={"mes": "2026-09", "pessoa": "x"}).status_code == 400
+
+
+@integ
+def test_modo_tv_por_cotador_e_alertas(como):
+    """O modo TV traz o mes da equipe, o dia, os numeros de cada cotador e os alertas pelas metas do Admin."""
+    su = URL.replace("os_app@", "postgres@")
+    adm = como("admin")
+    eq = adm.get("/os/equipe").json()["equipe"]
+    uid = eq[0]["user_id"]
+    with psycopg.connect(su, autocommit=True) as conn:
+        contas = conn.execute("select contas from os_homolog.itens where numero_evento = 'T1001' limit 1").fetchone()[0]
+        pid = conn.execute("insert into os_homolog.produtos (nome, nivel, assinatura) values ('ITEM TV', 'provavel', 'teste-tv') returning id").fetchone()[0]
+        ids = [conn.execute("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, andamento, responsavel_id)
+                               values (%s, %s, %s, current_date, %s, %s) returning id""", (pid, f"TV{k}", contas, a, uid)).fetchone()[0]
+               for k, a in enumerate(["enviada", "a_cotar", "a_cotar"])]
+        conn.execute("insert into os_homolog.item_andamento (item_id, de, para, por) values (%s, 'em_cotacao', 'enviada', %s)", (ids[0], uid))
+        conn.execute("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, andamento)
+                        values (%s, 'TV9', %s, current_date + 3, 'a_cotar')""", (pid, contas))
+    assert adm.put("/os/admin/parametros/tv.metas", json={"valor": {"encerra_hoje_max": 0, "sem_responsavel_max": 0, "x": 1}}).status_code == 400
+    assert adm.put("/os/admin/parametros/tv.metas", json={"valor": {"encerra_hoje_max": 0, "sem_responsavel_max": 0, "pct_apresentado_min": 99}}).status_code == 200
+    r = adm.get("/os/painel/tv").json()
+    eu = next(x for x in r["pessoas"] if x["user_id"] == uid)
+    assert eu["apresentadas_hoje"] >= 1 and eu["encerra_hoje"] >= 2 and eu["abertos"] >= 2
+    assert r["hoje"]["encerra_hoje"] >= 2 and r["hoje"]["sem_responsavel"] >= 1
+    textos = " | ".join(a["texto"] for a in r["alertas"])
+    assert "encerram hoje" in textos and "sem responsável" in textos and "abaixo da meta de 99" in textos
