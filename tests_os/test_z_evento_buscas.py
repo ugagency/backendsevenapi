@@ -482,3 +482,48 @@ def test_modo_tv_por_cotador_e_alertas(como):
     assert "encerram hoje" in textos and "sem responsável" in textos and "abaixo da meta de 99" in textos
     assert len(eu["semana"]) == 5 and len(eu["encerram"]) >= 2 and len(r["hoje"]["por_hora"]) == 12
     assert "serie_dias" in r["mes"] and "ganhas" in r["mes"]
+
+
+@integ
+def test_identificacao_limpa_013():
+    """PT | nao vira 'PT'; linha sem codigo com a mesma descricao de um produto com codigo vai para ele; juntar move o historico."""
+    su = URL.replace("os_app@", "postgres@")
+    desc = "VALVULA ESFERA;MATERIAL:ACO INOX;DIAMETRO:2POL;CONEXAO:ROSCA NPT;PRESSAO:1000PSI - 7Z9K2Q TESTE013"
+    with psycopg.connect(su, autocommit=True) as conn:
+        q = lambda s, *a: conn.execute(s, a)
+        assert q("select os_homolog.desc_norm('PT | ALICATE ISOLADO; TAM: 8POL')").fetchone()[0] == "ALICATE ISOLADO;TAM:8POL"
+        q("""insert into public.eventos_coletados (numero_evento, data_evento, uf, descricao, quantidade, unidade, titulo, conta)
+             values ('E013A', '31/12/2030', 'MG', %s, '1', 'PC', '99887766 - valvula', 'filial1')""", desc)
+        q("select os_homolog.sincronizar(null)")
+        com_codigo = q("select produto_id from os_homolog.linha_produto lp join os_homolog.linhas_evento l on l.id = lp.linha_id where l.numero_evento = 'E013A'").fetchone()[0]
+        q("""insert into public.eventos_coletados (numero_evento, data_evento, uf, descricao, quantidade, unidade, titulo, conta)
+             values ('E013B', '31/12/2030', 'MG', %s, '2', 'PC', 'sem codigo', 'filial1')""", desc)
+        q("select os_homolog.sincronizar(null)")
+        sem_codigo = q("select produto_id from os_homolog.linha_produto lp join os_homolog.linhas_evento l on l.id = lp.linha_id where l.numero_evento = 'E013B'").fetchone()[0]
+        assert sem_codigo == com_codigo
+        # juntar move o historico, desfazer devolve
+        a = q("insert into os_homolog.produtos (nome, assinatura, nivel) values ('A013', 'teste-013-a', 'certeza') returning id").fetchone()[0]
+        h = q("insert into os_homolog.historico_importado (origem, produto_id, preco_compra) values ('teste013', %s, 10) returning id", a).fetchone()[0]
+        j = q("select os_homolog.juntar_produto(%s, %s, null, 'teste')", a, com_codigo).fetchone()[0]
+        assert q("select produto_id from os_homolog.historico_importado where id = %s", h).fetchone()[0] == com_codigo
+        q("select os_homolog.desfazer_juncao(%s, null)", j)
+        assert q("select produto_id from os_homolog.historico_importado where id = %s", h).fetchone()[0] == a
+
+
+@integ
+def test_duplicados_codigos_diferentes(como):
+    su = URL.replace("os_app@", "postgres@")
+    desc = "MOTOR ELETRICO;POTENCIA:5CV;TENSAO:380V;POLOS:4;CARCACA:100L;FABRICANTE/REFERENCIA:WEG TESTE / W22DUP014"
+    with psycopg.connect(su, autocommit=True) as conn:
+        ids = [conn.execute("insert into os_homolog.produtos (nome, descricao, assinatura, nivel, ref_chave) values ('MOTOR', %s, %s, 'certeza', 'WEG TESTE|W22DUP014') returning id",
+                            (desc, a)).fetchone()[0] for a in ("V|99000014", "V|99000015")]
+    adm = como("admin")
+    gs = [g for g in adm.get("/os/conferencia/duplicados").json()["grupos"] if set(ids) <= set(g["ids"])]
+    assert len(gs) >= 1
+    assert adm.post(f"/os/conferencia/duplicados/{gs[0]['chave']}/diferentes").status_code == 200
+    restantes = [g for g in adm.get("/os/conferencia/duplicados").json()["grupos"] if set(ids) <= set(g["ids"])]
+    assert len(restantes) == len(gs) - 1
+    if restantes:
+        r = adm.post(f"/os/conferencia/duplicados/{restantes[0]['chave']}/juntar", json={"destino_id": ids[0]})
+        assert r.status_code == 200, r.text
+        assert adm.get("/os/conferencia/juncoes-automaticas").status_code == 200
