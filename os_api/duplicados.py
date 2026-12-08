@@ -1,6 +1,7 @@
 """Possiveis duplicados: codigos Vale diferentes com a mesma descricao completa ou a mesma referencia de fabricante.
 Nao juntam sozinhos (medida ou modelo podem ser diferentes): a IA da um parecer e a pessoa decide na Conferencia.
 Tambem lista as juncoes automaticas (codigo x sem codigo), cada uma com desfazer."""
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import psycopg
@@ -63,27 +64,37 @@ def rotas_duplicados() -> APIRouter:
         return {"grupos": gs, "juncoes_automaticas": auto, "ia": ia.configurada()}
 
     @r.post("/conferencia/duplicados/ia")
-    def pedir_ia(limite: int = Query(5, ge=1, le=10), u: UsuarioOS = Depends(exigir("identificacao.resolver"))):
+    def pedir_ia(limite: int = Query(10, ge=1, le=15), u: UsuarioOS = Depends(exigir("identificacao.resolver"))):
+        """Pede o parecer da IA para ate `limite` grupos de uma vez, em paralelo (cabe no tempo da Vercel).
+        A tela chama de novo ate `restantes` chegar a zero."""
         if not ia.configurada():
             raise HTTPException(status_code=503, detail="IA nao configurada (OS_OPENROUTER_KEY).")
-        feitos = 0
         with db.conexao() as conn:
             pend = [g for g in _grupos(conn) if not g["veredito"]][:limite]
-        for g in pend:
+
+        def parecer(g):
             txt = "\n\n".join(f"Cadastro {k + 1} (codigos {', '.join(p['codigos'] or [])}): {p['descricao']}" for k, p in enumerate(g["produtos"]))
             try:
-                resp = ia.chamar(SISTEMA, txt, timeout=40)
-            except ia.IAIndisponivel as e:
-                raise HTTPException(status_code=503, detail=str(e))
-            v = ia.extrair_json(resp["texto"]) or {}
-            ver = {"mesma_peca": bool(v.get("mesma_peca")), "confianca": str(v.get("confianca") or "baixa"), "motivo": str(v.get("motivo") or "")[:400]}
-            with db.conexao() as conn:
+                v = ia.extrair_json(ia.chamar(SISTEMA, txt, timeout=35)["texto"]) or {}
+            except Exception:  # um grupo que falha fica para a proxima rodada
+                return g["chave"], None
+            return g["chave"], {"mesma_peca": bool(v.get("mesma_peca")), "confianca": str(v.get("confianca") or "baixa"),
+                                "motivo": str(v.get("motivo") or "")[:400]}
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            res = list(ex.map(parecer, pend))
+        feitos = 0
+        with db.conexao() as conn:
+            for chave, ver in res:
+                if ver is None:
+                    continue
                 conn.execute("""insert into duplicados_revisao (chave, veredito, ia_em) values (%s, %s, now())
                                 on conflict (chave) do update set veredito = excluded.veredito, ia_em = now()""",
-                             (g["chave"], psycopg.types.json.Jsonb(ver)))
-            feitos += 1
-        with db.conexao() as conn:
+                             (chave, psycopg.types.json.Jsonb(ver)))
+                feitos += 1
             restantes = sum(1 for g in _grupos(conn) if not g["veredito"])
+        if pend and not feitos:
+            raise HTTPException(status_code=503, detail="A IA nao respondeu agora. Tente de novo em instantes.")
         return {"processados": feitos, "restantes": restantes}
 
     @r.post("/conferencia/duplicados/{chave}/juntar")
