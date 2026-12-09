@@ -25,7 +25,7 @@ from supabase import create_client, Client
 from dotenv import load_dotenv
 import credenciais
 
-# Proteção contra caracteres não-ASCII (emojis, acentos, texto vindo do Gemini) quebrando
+# Proteção contra caracteres não-ASCII (emojis, acentos, texto vindo da IA) quebrando
 # o stdout/stderr no Windows, cujo encoding padrão do console (cp1252) não os suporta.
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -154,27 +154,59 @@ atualizar_contas()
 if not CONTAS_COUPA:
     print("ERRO: nenhuma conta Coupa com usuario e senha (nem no banco, nem no .env).")
 
-def obter_marcas_em_lote(descricoes: list, tamanho_lote: int = 60) -> list:
-    """Extrai a marca do produto a partir da DESCRIÇÃO via Gemini, em lote.
-    Retorna lista do mesmo tamanho/ordem de `descricoes`. Nunca propaga exceção."""
-    resultado = ["Marca nao encontrada"] * len(descricoes)
+MARCA_NAO_ENCONTRADA = "Marca nao encontrada"
+MARCA_FALHA = "Marca nao encontrada (falha na IA)"
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        log("AVISO: GEMINI_API_KEY nao configurada. Pulando extracao de marca.")
-        return resultado
 
+def _alertar_falha_marca(motivo: str, total_itens: int):
+    """Avisa a equipe quando a extracao de marca falhou por inteiro. Nunca propaga excecao."""
+    texto = (f"ALERTA: extracao de marca falhou em todos os lotes ({total_itens} itens). "
+             f"As linhas sairam como '{MARCA_FALHA}'. Motivo: {motivo}")
+    log(texto)
+    destino = os.getenv("ALERTA_EMAIL_PARA")
+    host, usuario, senha = os.getenv("SMTP_HOST"), os.getenv("SMTP_USER"), os.getenv("SMTP_PASS")
+    if not (destino and host and usuario and senha):
+        log("AVISO: alerta por e-mail nao enviado (ALERTA_EMAIL_PARA/SMTP_* nao configurados).")
+        return
     try:
-        from google import genai
-        from google.genai import types as genai_types
+        import smtplib
+        from email.message import EmailMessage
+        msg = EmailMessage()
+        msg["Subject"] = "[Seven] Robo: extracao de marca falhou"
+        msg["From"] = usuario
+        msg["To"] = destino
+        msg.set_content(texto)
+        with smtplib.SMTP(host, int(os.getenv("SMTP_PORT", "587")), timeout=20) as s:
+            s.starttls()
+            s.login(usuario, senha)
+            s.send_message(msg)
+        log(f"Alerta de falha de marca enviado para {destino}.")
     except Exception as e:
-        log(f"AVISO: SDK google-genai indisponivel ({e}). Pulando extracao de marca.")
-        return resultado
+        log(f"AVISO: falha ao enviar alerta por e-mail: {e}")
 
-    modelo = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
-    client = genai.Client(api_key=api_key)
+
+def obter_marcas_em_lote(descricoes: list, tamanho_lote: int = 60) -> list:
+    """Extrai a marca do produto a partir da DESCRICAO via OpenRouter, em lote.
+    Retorna lista do mesmo tamanho/ordem de `descricoes`. Nunca propaga excecao.
+    Lote que falha sai como MARCA_FALHA (diferente de MARCA_NAO_ENCONTRADA, que e resposta da IA).
+    Se todos os lotes falharem, dispara _alertar_falha_marca."""
+    import urllib.request
+    import urllib.error
 
     total = len(descricoes)
+    resultado = [MARCA_FALHA] * total
+    if total == 0:
+        return resultado
+
+    chave = os.getenv("MARCA_OPENROUTER_KEY") or os.getenv("OS_OPENROUTER_KEY")
+    if not chave:
+        _alertar_falha_marca("MARCA_OPENROUTER_KEY nao configurada", total)
+        return resultado
+
+    modelo = os.getenv("MARCA_MODELO", "google/gemini-3.6-flash")
+    lotes_ok = 0
+    ultimo_erro = ""
+
     for inicio in range(0, total, tamanho_lote):
         fim = min(inicio + tamanho_lote, total)
         lote = descricoes[inicio:fim]
@@ -187,35 +219,64 @@ def obter_marcas_em_lote(descricoes: list, tamanho_lote: int = 60) -> list:
             "invente ou deduza uma marca a partir do tipo de produto.\n"
             "- NUNCA retorne \"VALE\" como marca — e o nome do cliente comprador, nao do "
             "fabricante.\n"
-            "- Se nao houver marca identificavel, retorne exatamente \"Marca nao encontrada\".\n"
+            f"- Se nao houver marca identificavel, retorne exatamente \"{MARCA_NAO_ENCONTRADA}\".\n"
             "- Retorne a marca em maiusculas, sem codigo de peca junto.\n"
-            "- Responda APENAS com um JSON array puro, sem markdown, no formato: "
-            '[{"indice": N, "marca": "..."}]\n\n'
+            "- Responda APENAS com um objeto JSON puro, sem markdown, no formato: "
+            '{"marcas": [{"indice": N, "marca": "..."}]}\n\n'
             f"Itens:\n{itens}"
+        )
+        corpo = json.dumps({
+            "model": modelo,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "reasoning": {"effort": "low"},  # extracao simples: raciocinio curto, menos custo e latencia
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/chat/completions",
+            data=corpo,
+            headers={"Authorization": f"Bearer {chave}", "Content-Type": "application/json",
+                     "X-Title": "Seven Robo Marca"},
+            method="POST",
         )
 
         try:
-            response = client.models.generate_content(
-                model=modelo,
-                contents=prompt,
-                config=genai_types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0,
-                ),
-            )
-            dados = json.loads(response.text)
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                conteudo = json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"] or ""
+            conteudo = re.sub(r"```(?:json)?", "", conteudo).strip()
+            dados = json.loads(conteudo)
+            if isinstance(dados, dict):
+                dados = dados.get("marcas", [])
+            if not isinstance(dados, list):
+                raise ValueError("resposta sem lista de marcas")
+
+            # Lote respondido: o que a IA nao devolveu vira "nao encontrada" (resposta valida), nao falha
+            for k in range(inicio, fim):
+                resultado[k] = MARCA_NAO_ENCONTRADA
             preenchidos = 0
             for item in dados:
+                if not isinstance(item, dict):
+                    continue
                 idx = item.get("indice")
                 marca = item.get("marca")
                 if isinstance(idx, int) and 0 <= idx < len(lote) and marca:
                     resultado[inicio + idx] = str(marca).strip().upper()
                     preenchidos += 1
+            lotes_ok += 1
             log(f"Marcas: lote {inicio}-{fim - 1}: {preenchidos}/{len(lote)} preenchidas.")
+        except urllib.error.HTTPError as e:
+            try:
+                detalhe = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                detalhe = ""
+            ultimo_erro = f"HTTP {e.code} {detalhe}"
+            log(f"AVISO: falha ao obter marcas do lote {inicio}-{fim - 1}: {ultimo_erro}")
         except Exception as e:
-            log(f"AVISO: falha ao obter marcas do lote {inicio}-{fim - 1}: {e}")
-            continue
+            ultimo_erro = f"{type(e).__name__}: {e}"
+            log(f"AVISO: falha ao obter marcas do lote {inicio}-{fim - 1}: {ultimo_erro}")
 
+    if lotes_ok == 0:
+        _alertar_falha_marca(ultimo_erro or "erro desconhecido", total)
     return resultado
 
 def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pular_verificacao_duplicados: bool = False, coletor=None, simular: bool = False, dados_conta: dict = None, retomar: str = None) -> str:
@@ -841,7 +902,7 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
             rows = list(ws.iter_rows(min_row=2, values_only=True))
 
             descricoes = [r[4] if len(r) > 4 else '' for r in rows]
-            log(f"--- Extraindo marcas via Gemini para {len(descricoes)} item(ns) ---")
+            log(f"--- Extraindo marcas via OpenRouter para {len(descricoes)} item(ns) ---")
             marcas = obter_marcas_em_lote(descricoes)
             rows = [r[:8] + (marcas[i],) for i, r in enumerate(rows)]
 
@@ -957,7 +1018,7 @@ def enviar_planilha(caminho: str, filename: str):
     log(f"Upload concluido. URL publica: {res}")
 
 CABECALHO_PLANILHA = ["Numero do evento", "Titulo", "UF(VALE)", "DATA", "DESCRIÇÃO", "QTDE", "UNID. MED", "pagina de descrição", "Marca"]
-_VALORES_VAZIOS = {"", "none", "n/a", "uf nao encontrada", "titulo nao encontrado", "marca nao encontrada"}
+_VALORES_VAZIOS = {"", "none", "n/a", "uf nao encontrada", "titulo nao encontrado", "marca nao encontrada", "marca nao encontrada (falha na ia)"}
 _CAMPOS_CONFERIDOS = {2: "UF", 3: "DATA", 4: "DESCRICAO", 5: "QTDE", 6: "UNID"}
 
 def _vazio(v) -> bool:
