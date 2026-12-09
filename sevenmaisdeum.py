@@ -123,9 +123,9 @@ def executar_funcao():
         if total == 0:
             return resultado
 
-        chave = os.getenv("OS_OPENROUTER_KEY")
+        chave = os.getenv("MARCA_OPENROUTER_KEY") or os.getenv("OS_OPENROUTER_KEY")
         if not chave:
-            _alertar_falha_marca("OS_OPENROUTER_KEY nao configurada", total)
+            _alertar_falha_marca("MARCA_OPENROUTER_KEY nao configurada", total)
             return resultado
 
         modelo = os.getenv("MARCA_MODELO", "google/gemini-3.6-flash")
