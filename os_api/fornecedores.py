@@ -209,12 +209,17 @@ def rotas_fornecedores() -> APIRouter:
             cond.append("exists (select 1 from fornecedor_marcas fm join marcas m on m.id = fm.marca_id where fm.fornecedor_id = f.id and m.nome = %s)")
             par.append(marca.strip().upper())
         with db.conexao() as conn:
-            rows = lista(conn, f"""select f.id, f.nome, f.cidade, f.uf, f.contato, f.telefone, f.email, f.ativo,
+            rows = lista(conn, f"""select f.id, f.nome, f.cidade, f.uf,
+                f.contato, f.telefone, f.email, f.ativo, pc.nome vendedor_nome, pc.email vendedor_email, pc.telefone vendedor_telefone,
+                (select count(*) from fornecedor_contatos fc where fc.fornecedor_id = f.id and fc.ativo) contatos,
                 coalesce((select array_agg(m.nome order by m.nome) from fornecedor_marcas fm join marcas m on m.id = fm.marca_id where fm.fornecedor_id = f.id), '{{}}') marcas,
                 (select count(*) from produto_fornecedores pf where pf.fornecedor_id = f.id) produtos,
                 (select count(*) from cotacoes c join resultados rs on rs.cotacao_id = c.id where c.fornecedor_id = f.id) com_resultado,
                 (select count(*) from cotacoes c join resultados rs on rs.cotacao_id = c.id where c.fornecedor_id = f.id and rs.resultado = 'ganha') ganhas
-                from fornecedores f where {' and '.join(cond)} order by f.nome limit 500""", par)
+                from fornecedores f
+                left join lateral (select fc.nome, fc.email, fc.telefone from fornecedor_contatos fc
+                                   where fc.fornecedor_id = f.id and fc.ativo order by fc.principal desc, fc.id limit 1) pc on true
+                where {' and '.join(cond)} order by f.nome limit 500""", par)
             marcas = [m["nome"] for m in lista(conn, "select nome from marcas order by nome")]
         return {"fornecedores": rows, "marcas": marcas}
 
