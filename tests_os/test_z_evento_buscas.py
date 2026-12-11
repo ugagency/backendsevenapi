@@ -527,3 +527,27 @@ def test_duplicados_codigos_diferentes(como):
         r = adm.post(f"/os/conferencia/duplicados/{restantes[0]['chave']}/juntar", json={"destino_id": ids[0]})
         assert r.status_code == 200, r.text
         assert adm.get("/os/conferencia/juncoes-automaticas").status_code == 200
+
+
+@integ
+def test_desempenho_usa_historico_do_power_bi(como):
+    """Mes sem trabalho no Seven OS mostra o historico do Power BI; a pessoa do historico filtra por nome.
+    Mes em que a equipe ja trabalhou no OS continua com os numeros do OS."""
+    su = URL.replace("os_app@", "postgres@")
+    with psycopg.connect(su, autocommit=True) as conn:
+        conn.execute("""insert into os_homolog.desempenho_historico (mes, pessoa, status, linhas) values
+            ('2019-05-01', 'ANA', 'Preço apresentado ao cliente', 30), ('2019-05-01', 'ANA', 'Fornecedor não respondeu', 70),
+            ('2019-05-01', 'BIA', 'Preço apresentado ao cliente', 10) on conflict do nothing""")
+        conn.execute("insert into os_homolog.desempenho_historico_orcado (mes, pessoa, orcado) values ('2019-05-01', 'ANA', 1000.50) on conflict do nothing")
+        n = conn.execute("select sum(linhas) from os_homolog.desempenho_historico where mes = '2026-10-01'").fetchone()[0]
+    assert n == 8684  # a 015 grava o Power BI de outubro
+    adm = como("admin")
+    r = adm.get("/os/painel/desempenho", params={"mes": "2019-05"}).json()
+    assert r["linhas"] == 110 and r["apresentadas"] == 40 and r["fonte"] == "Power BI da Seven" and r["pessoas_historico"] == ["ANA", "BIA"]
+    assert "2019-05" in r["meses"]
+    d = adm.get("/os/painel/desempenho", params={"mes": "2019-05", "pessoa": ["hist:ANA"]}).json()
+    assert d["linhas"] == 100 and d["apresentadas"] == 30 and d["pct_apresentado"] == 30.0 and d["total_orcado"] == 1000.5
+    assert {x["status"]: x["linhas"] for x in d["status"]}["Fornecedor não respondeu"] == 70
+    # setembro de 2026 tem trabalho no OS nos dados de teste: vale o OS, nao o historico
+    assert adm.get("/os/painel/desempenho", params={"mes": "2026-09"}).json()["pessoas_historico"] == []
+    assert adm.get("/os/painel/desempenho", params={"pessoa": ["hist:" + "x" * 80]}).status_code == 400

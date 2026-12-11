@@ -131,7 +131,7 @@ APRESENTADO = "Preço apresentado ao cliente"
 EM_ANDAMENTO = "Ainda não cotado"
 
 
-def calcular_desempenho(conn, u: UsuarioOS, mes: date, pessoas: list, conta: Optional[int]) -> dict:
+def calcular_desempenho(conn, u: UsuarioOS, mes: date, pessoas: list, conta: Optional[int], pessoas_hist: Optional[list] = None) -> dict:
     """O mesmo quadro do Power BI da Seven ("Desempenho VALE"), pelo prazo do evento no mes:
     linhas a trabalhar, linhas apresentadas ao cliente (enviadas ao Coupa, ganhas ou perdidas), media por dia util,
     percentual apresentado, total orcado (venda x quantidade das apresentadas) e as linhas por status/motivo."""
@@ -167,6 +167,25 @@ def calcular_desempenho(conn, u: UsuarioOS, mes: date, pessoas: list, conta: Opt
            "base": "prazo do evento no mês" + (", só os itens das pessoas escolhidas" if pessoas else "")}
     if pode(u, "venda.ver"):
         res["total_orcado"] = num(t["orcado"]) or 0.0
+    # Mes em que a equipe ainda nao trabalhava no Seven OS (nada apresentado nem declinado aqui): vale o historico do
+    # Power BI da Seven, se houver. Pessoa do historico = nome do vendedor no Power BI (ex.: DUDA), escolhida como "hist:NOME".
+    trabalhado = apr or any(x["status"] not in (APRESENTADO, EM_ANDAMENTO) for x in st)
+    hist_pessoas = [x["pessoa"] for x in lista(conn, "select distinct pessoa from desempenho_historico where mes = %s order by 1", (ini,))]
+    if hist_pessoas and not trabalhado:
+        nomes = [x[5:] for x in pessoas_hist] if pessoas_hist else hist_pessoas
+        hs = lista(conn, """select status, sum(linhas)::int linhas from desempenho_historico
+                            where mes = %s and pessoa = any(%s) group by 1 order by 2 desc""", (ini, nomes))
+        orc = um(conn, "select sum(orcado) v, min(fonte) fonte from desempenho_historico_orcado where mes = %s and pessoa = any(%s)", (ini, nomes))
+        linhas = sum(x["linhas"] for x in hs)
+        apr = sum(x["linhas"] for x in hs if x["status"] == APRESENTADO)
+        res.update({"linhas": linhas, "apresentadas": apr, "status": hs,
+                    "media_dia": round(apr / uteis, 2) if uteis else None,
+                    "pct_apresentado": round(100.0 * apr / linhas, 2) if linhas else None,
+                    "fonte": orc["fonte"] or "Power BI da Seven",
+                    "base": "histórico do Power BI da Seven" + (", só as pessoas escolhidas" if pessoas_hist else "")})
+        if pode(u, "venda.ver"):
+            res["total_orcado"] = num(orc["v"]) or 0.0
+    res["pessoas_historico"] = hist_pessoas if hist_pessoas and not trabalhado else []
     return res
 
 
@@ -322,12 +341,16 @@ def rotas_painel() -> APIRouter:
             raise HTTPException(status_code=403, detail="Conta nao liberada para voce.")
         m = date(int(mes[:4]), int(mes[5:]), 1) if mes else date.today().replace(day=1)
         with db.conexao() as conn:
-            meses = [x["m"] for x in lista(conn, """select distinct to_char(prazo, 'YYYY-MM') m from itens
-                                                   where prazo is not null and contas && %s::bigint[] order by 1 desc limit 24""",
+            meses = [x["m"] for x in lista(conn, """select m from (
+                                                     select distinct to_char(prazo, 'YYYY-MM') m from itens
+                                                     where prazo is not null and contas && %s::bigint[]
+                                                     union select distinct to_char(mes, 'YYYY-MM') from desempenho_historico) x
+                                                   order by 1 desc limit 24""",
                                            (list(u.contas),))]
-            pessoas = [x for x in pessoa if x]
-            if any(not re.fullmatch(r"[0-9a-fA-F-]{36}", x) for x in pessoas):
+            hist = [x for x in pessoa if x and x.startswith("hist:")]
+            pessoas = [x for x in pessoa if x and not x.startswith("hist:")]
+            if any(not re.fullmatch(r"[0-9a-fA-F-]{36}", x) for x in pessoas) or any(len(x) > 65 for x in hist):
                 raise HTTPException(status_code=400, detail="Pessoa invalida.")
-            return {**calcular_desempenho(conn, u, m, pessoas, conta), "meses": meses}
+            return {**calcular_desempenho(conn, u, m, pessoas, conta, hist), "meses": meses}
 
     return r
