@@ -116,9 +116,13 @@ def test_04_fornecedores_vinculo_e_abas(como):
     assert c.post(f"/os/produtos/{ESTADO['p1']}/fornecedores", json={"fornecedor_id": f1["id"]}).status_code == 201
     assert item(c, "T1001")["aba"] == "pronto" and item(c, "T1004")["aba"] == "pronto"
     assert c.get("/os/fila", params={"aba": "pronto"}).json()["total"] >= 2
-    # juntar duas escritas do mesmo fornecedor
+    # juntar duas escritas do mesmo fornecedor (os contatos do juntado vao junto, sem repetir e-mail nem principal)
+    assert c.post(f"/os/fornecedores/{f2['id']}/contatos", json={"nome": "Maria", "email": "maria@rolbetim.test", "principal": True}).status_code == 201
+    assert c.post(f"/os/fornecedores/{f2['id']}/contatos", json={"nome": "Joao 2", "email": "VENDAS@rolbetim.test"}).status_code == 201
     j = c.post("/os/fornecedores/juntar", json={"manter_id": f1["id"], "juntar_id": f2["id"]}).json()
     assert "Rol. Betim Ltda" in j["outros_nomes"] and j["marcas"] == ["NSK", "SKF"]
+    emails = sorted((x["email"] or "").lower() for x in j["contatos"])
+    assert emails == ["maria@rolbetim.test", "vendas@rolbetim.test"] and sum(1 for x in j["contatos"] if x["principal"]) == 1
     assert c.get(f"/os/fornecedores/{f2['id']}").status_code == 404
     assert c.post("/os/fornecedores", json={"nome": "rol. betim ltda"}).status_code == 409  # variacao conhecida nao vira cadastro novo
     lst = c.get("/os/fornecedores", params={"busca": "Rol. Betim"}).json()["fornecedores"]

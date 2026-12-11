@@ -333,6 +333,19 @@ def rotas_fornecedores() -> APIRouter:
                          "select produto_id, %s, origem, confirmado_por, confirmado_em from produto_fornecedores where fornecedor_id = %s on conflict do nothing", (k, j))
             conn.execute("update cotacoes set fornecedor_id = %s where fornecedor_id = %s", (k, j))
             conn.execute("update solicitacoes_cotacao set fornecedor_id = %s where fornecedor_id = %s", (k, j))
+            conn.execute("update sugestoes_web set fornecedor_id = %s where fornecedor_id = %s", (k, j))
+            # contatos vao junto (o delete abaixo apagaria em cascata); e-mail repetido fica so o do cadastro mantido
+            tem_principal = conn.execute("select 1 from fornecedor_contatos where fornecedor_id = %s and principal", (k,)).fetchone()
+            conn.execute("""update fornecedor_contatos c set fornecedor_id = %s, principal = case when %s then false else c.principal end
+                            where c.fornecedor_id = %s and not exists (select 1 from fornecedor_contatos x
+                              where x.fornecedor_id = %s and lower(coalesce(x.email, '')) = lower(coalesce(c.email, '')) and c.email is not null)""",
+                         (k, bool(tem_principal), j, k))
+            conn.execute("""update fornecedor_contatos c set principal = false where c.fornecedor_id = %s and c.principal
+                            and exists (select 1 from fornecedor_contatos x where x.fornecedor_id = c.fornecedor_id and x.principal and x.id < c.id)""", (k,))
+            conn.execute("""update fornecedores a set cidade = coalesce(a.cidade, b.cidade), uf = coalesce(a.uf, b.uf),
+                            contato = coalesce(a.contato, b.contato), telefone = coalesce(a.telefone, b.telefone),
+                            email = coalesce(a.email, b.email), observacao = coalesce(a.observacao, b.observacao)
+                            from fornecedores b where a.id = %s and b.id = %s""", (k, j))
             conn.execute("delete from sugestoes_fornecedor where fornecedor_id = %s", (j,))
             conn.execute("delete from fornecedores where id = %s", (j,))
             auditar(conn, origem=origem(u), entidade="fornecedor", entidade_id=k, acao="alterar", user_id=u.id,
