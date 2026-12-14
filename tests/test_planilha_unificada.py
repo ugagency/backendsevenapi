@@ -47,7 +47,7 @@ modo = {"f2": "ok", "upload": "ok"}
 chamadas = []
 
 
-def robo_falso(data, filename, conta_id, pular=False, coletor=None, simular=False, dados_conta=None):
+def robo_falso(data, filename, conta_id, pular=False, coletor=None, simular=False, dados_conta=None, retomar=None):
     assert dados_conta and dados_conta["id"] == conta_id  # o robo recebe o retrato da conta
     chamadas.append({"conta": conta_id, "simular": simular, "coletor": coletor is not None})
     if conta_id == "filial2" and modo["f2"] != "ok":
@@ -90,14 +90,14 @@ res = rodar(["filial1", "filial2"])
 assert res == {"filial1": "ok", "filial2": "ok"}, res
 assert len(enviados) == 1 and enviados[0].startswith("eventos_todas_051126_"), enviados
 rows = ler(os.path.join(SAIDA, enviados[0]))
-assert rows[0][:9] == m.CABECALHO_PLANILHA and rows[0][-1] == "Filiais"
+assert rows[0][:10] == m.CABECALHO_PLANILHA and rows[0][-1] == "Filiais"
 corpo = rows[1:]
 assert len(corpo) == 7, len(corpo)  # 12 recebidas - 5 repetidas
 por = {(r[0], r[1], r[4]): r for r in corpo}
 assert len(por) == len(corpo)
-assert por[("100", "10", "PARAFUSO M8")][9] == "Seven Matriz, Seven Filial 2"
-assert por[("100", "20", "PORCA M8")][9] == "Seven Filial 2"
-assert por[("400", "10", "CABO")][9] == "Seven Filial 2"
+assert por[("100", "10", "PARAFUSO M8")][10] == "Seven Matriz, Seven Filial 2"
+assert por[("100", "20", "PORCA M8")][10] == "Seven Filial 2"
+assert por[("400", "10", "CABO")][10] == "Seven Filial 2"
 assert por[("101", "10", "VALVULA")][2] == "BA" and por[("101", "10", "VALVULA")][8] == "GEMU"  # completou o que faltava
 assert por[("300", "10", "BOMBA")][2] == "SP" and por[("300", "10", "BOMBA")][5] == "4"          # manteve a 1a conta
 assert [int(r[0]) for r in corpo] == sorted(int(r[0]) for r in corpo)                            # ordenado por evento
@@ -108,7 +108,7 @@ print("1) ok - planilha unica, repetidos fundidos, itens distintos preservados")
 modo["f2"] = "erro: Login no Coupa falhou"
 res = rodar(["filial1", "filial2"])
 corpo = ler(os.path.join(SAIDA, enviados[0]))[1:]
-assert len(corpo) == 5 and all(r[9] == "Seven Matriz" for r in corpo)
+assert len(corpo) == 5 and all(r[10] == "Seven Matriz" for r in corpo)
 assert res["filial2"].startswith("erro")
 print("2) ok - falha de login numa filial nao gera planilha vazia nem esconde o erro")
 

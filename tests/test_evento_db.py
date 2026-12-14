@@ -14,8 +14,10 @@ e = m.montar_evento_db("filial2", linha, date(2026, 11, 3))
 assert e["data_inicio"] == "2026-11-03", e                  # inicio = dia pesquisado, formato ISO (coluna date)
 assert e["data_evento"] == "10/11/26", e                    # o prazo continua em data_evento
 assert e["conta"] == "filial2" and e["numero_evento"] == "303654" and e["marca"] == "PLASSER"
-assert set(e) == {"conta", "numero_evento", "titulo", "uf", "data_evento", "data_inicio", "descricao", "quantidade", "unidade", "marca"}
+assert set(e) == {"conta", "numero_evento", "titulo", "uf", "data_evento", "data_inicio", "descricao", "quantidade", "unidade", "marca", "proposta_obrigatoria"}
 assert m.montar_evento_db("filial1", linha, None)["data_inicio"] is None
+assert e["proposta_obrigatoria"] == ""                                 # linha antiga (9 colunas)
+assert m.montar_evento_db("filial1", linha + ("Tecnica",), None)["proposta_obrigatoria"] == "Tecnica"
 # data com ano de 4 digitos tambem vira date valida
 assert m.parse_date_str("03/11/2026").isoformat() == m.parse_date_str("03/11/26").isoformat() == "2026-11-03"
 print("TESTE OK: data_inicio gravada em ISO; prazo segue em data_evento")
