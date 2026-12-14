@@ -15,6 +15,7 @@ from selenium import webdriver
 from selenium.webdriver.common.by import By
 from coupa_lista import varrer_pagina, resumo_texto
 from coupa_descricao import coletar_descricoes
+from coupa_proposta import detectar_propostas, rotulo_proposta
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -136,6 +137,7 @@ def montar_evento_db(conta_id: str, r, data_inicio) -> dict:
         "quantidade": str(r[5]) if r[5] is not None else "",
         "unidade": str(r[6]) if r[6] is not None else "",
         "marca": str(r[8]) if len(r) > 8 and r[8] is not None else "",
+        "proposta_obrigatoria": str(r[9]) if len(r) > 9 and r[9] is not None else "",
     }
 
 def parse_date_str(s: str):
@@ -354,7 +356,7 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
         wb = Workbook()
         ws = wb.active
         ws.title = "Eventos"
-        ws.append(["Numero do evento", "Titulo", "UF(VALE)", "DATA", "DESCRIÇÃO", "QTDE", "UNID. MED", "pagina de descrição", "Marca"])
+        ws.append(["Numero do evento", "Titulo", "UF(VALE)", "DATA", "DESCRIÇÃO", "QTDE", "UNID. MED", "pagina de descrição", "Marca", "Proposta obrigatoria"])
         
         wait = WebDriverWait(driver, 20)
         log("Acessando página de login...")
@@ -484,7 +486,7 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
                         log(f"ERRO ao verificar evento {numero_evento} no banco: {e_db}")
                 total_coletados += 1
                 log(f"  [{total_coletados}] Evento coletado: {numero_evento} | prazo: {data_final}")
-                ws.append([numero_evento, '', '', data_final, '', '', '', '', ''])
+                ws.append([numero_evento, '', '', data_final, '', '', '', '', '', ''])
                 return None
 
             while True:
@@ -649,11 +651,25 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
                 _falha_evento("sem elemento de expansao")
                 continue
 
+            # --- PROPOSTA OBRIGATORIA (asterisco em 'Resposta a Proposta Tecnica/Comercial') ---
+            # Lido do HTML da pagina ja aberta; vale para todas as linhas (itens) do evento.
+            try:
+                _det_prop = detectar_propostas(driver.page_source)
+                proposta_evento = rotulo_proposta(_det_prop)
+            except Exception as e_prop:
+                _det_prop, proposta_evento = {"trechos": []}, "Nao verificado"
+                log(f"  AVISO: falha ao ler proposta obrigatoria do evento {evento}: {type(e_prop).__name__}")
+            log(f"  Proposta obrigatoria: {proposta_evento}")
+            if proposta_evento != "Nenhuma":
+                log(f"  Proposta: trechos lidos {_det_prop.get('trechos')}")
+            if ws.cell(row=1, column=10).value in (None, ""):
+                ws.cell(row=1, column=10, value="Proposta obrigatoria")
+
             # Duplicar a linha do evento pelo número de elementos encontrados
             linhas_evento = [row]
             if len(elementos) > 1:
                 for i in range(len(elementos) - 1):
-                    nova_linha = [evento, row[1].value, row[2].value, row[3].value, '', '', '', '', '']
+                    nova_linha = [evento, row[1].value, row[2].value, row[3].value, '', '', '', '', '', '']
                     ws.append(nova_linha)
                 wb.save(EXCEL_PATH)
                 linhas_evento = [r for r in ws.iter_rows(min_row=2) if r[0].value == evento]
@@ -689,6 +705,8 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
 
             # duplicar linha já feito acima; garante linhas_evento atualizado
             linhas_evento = [r for r in ws.iter_rows(min_row=2) if r[0].value == evento]
+            for _r in linhas_evento:
+                ws.cell(row=_r[0].row, column=10, value=proposta_evento)
 
             processed = 0
             idx = 0
@@ -904,7 +922,7 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
             descricoes = [r[4] if len(r) > 4 else '' for r in rows]
             log(f"--- Extraindo marcas via OpenRouter para {len(descricoes)} item(ns) ---")
             marcas = obter_marcas_em_lote(descricoes)
-            rows = [r[:8] + (marcas[i],) for i, r in enumerate(rows)]
+            rows = [r[:8] + (marcas[i],) + ((r[9] if len(r) > 9 else None),) for i, r in enumerate(rows)]
 
             def sort_key(row):
                 v = row[0]
@@ -945,7 +963,15 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
                     # Upsert precisa de UPDATE quando o evento ja existe; a chave publica so tem INSERT
                     # (RLS), entao a gravacao usa a chave de servidor quando ela esta configurada.
                     cliente_gravacao = supabase_admin if supabase_admin is not None else supabase
-                    cliente_gravacao.table("eventos_coletados").upsert(eventos_para_inserir, on_conflict="conta,numero_evento,titulo").execute()
+                    try:
+                        cliente_gravacao.table("eventos_coletados").upsert(eventos_para_inserir, on_conflict="conta,numero_evento,titulo").execute()
+                    except Exception as e_col:
+                        # Banco sem a migracao 005 (coluna proposta_obrigatoria): grava o resto para nao perder a captura.
+                        if "proposta_obrigatoria" not in str(e_col):
+                            raise
+                        log("AVISO: coluna proposta_obrigatoria nao existe no banco (rodar migrations/005); gravando sem ela.")
+                        sem_prop = [{k: v for k, v in ev.items() if k != "proposta_obrigatoria"} for ev in eventos_para_inserir]
+                        cliente_gravacao.table("eventos_coletados").upsert(sem_prop, on_conflict="conta,numero_evento,titulo").execute()
                     log(f"Banco atualizado: {len(eventos_para_inserir)} evento(s) inserido(s)/atualizados.")
                 except Exception as e_db:
                     log(f"ERRO ao inserir eventos no banco: {e_db}")
@@ -1017,9 +1043,9 @@ def enviar_planilha(caminho: str, filename: str):
     res = supabase.storage.from_(SUPABASE_BUCKET).get_public_url(filename)
     log(f"Upload concluido. URL publica: {res}")
 
-CABECALHO_PLANILHA = ["Numero do evento", "Titulo", "UF(VALE)", "DATA", "DESCRIÇÃO", "QTDE", "UNID. MED", "pagina de descrição", "Marca"]
+CABECALHO_PLANILHA = ["Numero do evento", "Titulo", "UF(VALE)", "DATA", "DESCRIÇÃO", "QTDE", "UNID. MED", "pagina de descrição", "Marca", "Proposta obrigatoria"]
 _VALORES_VAZIOS = {"", "none", "n/a", "uf nao encontrada", "titulo nao encontrado", "marca nao encontrada", "marca nao encontrada (falha na ia)"}
-_CAMPOS_CONFERIDOS = {2: "UF", 3: "DATA", 4: "DESCRICAO", 5: "QTDE", 6: "UNID"}
+_CAMPOS_CONFERIDOS = {2: "UF", 3: "DATA", 4: "DESCRICAO", 5: "QTDE", 6: "UNID", 9: "PROPOSTA"}
 
 def _vazio(v) -> bool:
     return v is None or str(v).strip().lower() in _VALORES_VAZIOS
@@ -1050,7 +1076,7 @@ def montar_planilha_unificada(por_conta: dict, nomes: dict, caminho: str):
         vistas = {}
         for r in linhas:
             total += 1
-            linha = (list(r) + [None] * 9)[:9]
+            linha = (list(r) + [None] * 10)[:10]
             base_chave = (str(linha[0]).strip(), "" if linha[1] is None else str(linha[1]).strip())
             ordem = vistas.get(base_chave, 0)
             vistas[base_chave] = ordem + 1
@@ -1064,7 +1090,7 @@ def montar_planilha_unificada(por_conta: dict, nomes: dict, caminho: str):
             item["contas"].append(conta_id)
             base = item["linha"]
             divergentes = []
-            for i in range(9):
+            for i in range(10):
                 if _vazio(base[i]) and not _vazio(linha[i]):
                     base[i] = linha[i]  # completa o que a primeira conta não conseguiu ler
                 elif i in _CAMPOS_CONFERIDOS and not _vazio(linha[i]) and str(base[i]).strip() != str(linha[i]).strip():

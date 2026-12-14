@@ -11,6 +11,7 @@ def executar_funcao():
     from selenium import webdriver
     from selenium.webdriver.common.by import By
     from coupa_descricao import coletar_descricoes
+    from coupa_proposta import detectar_propostas, rotulo_proposta
     from selenium.webdriver.common.keys import Keys
     from selenium.webdriver.support.ui import WebDriverWait
     from selenium.webdriver.support import expected_conditions as EC
@@ -210,7 +211,7 @@ def executar_funcao():
     wb = Workbook()
     ws = wb.active
     ws.title = "Eventos"
-    ws.append(["Numero do evento", "Titulo", "UF(VALE)", "DATA", "DESCRIÇÃO", "QTDE", "UNID. MED", "pagina de descrição", "Marca"])
+    ws.append(["Numero do evento", "Titulo", "UF(VALE)", "DATA", "DESCRIÇÃO", "QTDE", "UNID. MED", "pagina de descrição", "Marca", "Proposta obrigatoria"])
     wb.save(EXCEL_PATH)
 
     # --- INICIA SELENIUM ---
@@ -282,7 +283,7 @@ def executar_funcao():
                 data_final = colunas[3].text.strip()
                 print(f"Número do evento: {numero_evento} | Data final: {data_final}")
 
-                ws.append([numero_evento, '', '', data_final, '', '', '', '', ''])
+                ws.append([numero_evento, '', '', data_final, '', '', '', '', '', ''])
 
             except Exception as e:
                 print(f"⚠️ Não foi possível extrair dados da linha: {e}")
@@ -354,11 +355,25 @@ def executar_funcao():
             print(f"⚠️ Nenhum elemento de expansão encontrado no evento {evento}")
             continue
 
+        # --- PROPOSTA OBRIGATORIA (asterisco em 'Resposta a Proposta Tecnica/Comercial') ---
+        # Lido do HTML da pagina ja aberta; vale para todas as linhas (itens) do evento.
+        try:
+            _det_prop = detectar_propostas(driver.page_source)
+            proposta_evento = rotulo_proposta(_det_prop)
+        except Exception as e_prop:
+            _det_prop, proposta_evento = {"trechos": []}, "Nao verificado"
+            print(f"  AVISO: falha ao ler proposta obrigatoria do evento {evento}: {type(e_prop).__name__}")
+        print(f"  Proposta obrigatoria: {proposta_evento}")
+        if proposta_evento != "Nenhuma":
+            print(f"  Proposta: trechos lidos {_det_prop.get('trechos')}")
+        if ws.cell(row=1, column=10).value in (None, ""):
+            ws.cell(row=1, column=10, value="Proposta obrigatoria")
+
         # Duplicar a linha do evento pelo número de elementos encontrados
         linhas_evento = [row]
         if len(elementos) > 1:
             for i in range(len(elementos) - 1):
-                nova_linha = [evento, row[1].value, row[2].value, row[3].value, '', '', '', '', '']
+                nova_linha = [evento, row[1].value, row[2].value, row[3].value, '', '', '', '', '', '']
                 ws.append(nova_linha)
             wb.save(EXCEL_PATH)
             linhas_evento = [r for r in ws.iter_rows(min_row=2) if r[0].value == evento]
@@ -394,6 +409,8 @@ def executar_funcao():
 
         # duplicar linha já feito acima; garante linhas_evento atualizado
         linhas_evento = [r for r in ws.iter_rows(min_row=2) if r[0].value == evento]
+        for _r in linhas_evento:
+            ws.cell(row=_r[0].row, column=10, value=proposta_evento)
 
         processed = 0
         max_attempts_per_index = 5
@@ -599,7 +616,7 @@ def executar_funcao():
         descricoes = [r[4] if len(r) > 4 else '' for r in rows]
         print(f"--- Extraindo marcas via OpenRouter para {len(descricoes)} item(ns) ---")
         marcas = obter_marcas_em_lote(descricoes)
-        rows = [r[:8] + (marcas[i],) for i, r in enumerate(rows)]
+        rows = [r[:8] + (marcas[i],) + ((r[9] if len(r) > 9 else None),) for i, r in enumerate(rows)]
 
         def sort_key(row):
             v = row[0]
