@@ -16,6 +16,7 @@ from selenium.webdriver.common.by import By
 from coupa_lista import varrer_pagina, resumo_texto
 from coupa_descricao import coletar_descricoes
 from coupa_proposta import detectar_propostas, rotulo_proposta
+from coupa_evento import pagina_e_do_evento, linha_detalhada
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -566,11 +567,25 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
         log(f"--- FASE 2: Detalhando {total_eventos} evento(s) ---")
         fase2_iniciada = True
         falhas_seguidas = 0
+        sem_itens = []            # eventos abertos normalmente, mas sem itens (encerrados durante a rodada)
+        sem_itens_seguidos = 0
 
         def _falha_evento(motivo):
             """Evento sem itens. Tres seguidos (13/11: 18 seguidos, ~41 s cada, ate a janela cair) =
             sessao do Coupa provavelmente perdida: para a conta e a fila retoma com login novo."""
-            nonlocal falhas_seguidas
+            nonlocal falhas_seguidas, sem_itens_seguidos
+            # 15/12: eventos encerrados entre a lista e o detalhe abrem normalmente, so que sem itens.
+            # Tres seguidos derrubavam a conta e descartavam o que ja estava detalhado.
+            try:
+                sessao_viva = pagina_e_do_evento(driver.title, evento)
+            except Exception:
+                sessao_viva = False
+            if sessao_viva:
+                falhas_seguidas = 0
+                sem_itens_seguidos += 1
+                sem_itens.append(str(evento))
+                log(f"  Evento {evento} abriu sem itens ({motivo}); provavelmente encerrado. Pulando, sem gravar.")
+                return
             falhas_seguidas += 1
             try:
                 log(f"  DIAGNOSTICO {motivo}: url={driver.current_url} | titulo={driver.title!r}")
@@ -627,16 +642,18 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
 
             # Scroll e abre seção das informações
             driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            # Muitos encerrados em sequencia: espera menos por evento (senao sao ~41 s em cada um).
+            espera_itens = wait if sem_itens_seguidos < 3 else WebDriverWait(driver, 6)
             # Tenta encontrar o seletor principal ou o fallback conforme solicitado
             try:
-                wait.until(EC.presence_of_element_located((By.CLASS_NAME, "s-expandLines")))
+                espera_itens.until(EC.presence_of_element_located((By.CLASS_NAME, "s-expandLines")))
                 seletor_atual = (By.CLASS_NAME, "s-expandLines")
                 query_css = ".s-expandLines"
             except:
                 log("⚠️ s-expandLines não encontrado, tentando fallback...")
                 fallback_css = ".sidebar.-supplier.-borderLeft.flexPosition__element.-shrink.s-expandSidebar.-clickable"
                 try:
-                    wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, fallback_css)))
+                    espera_itens.until(EC.presence_of_element_located((By.CSS_SELECTOR, fallback_css)))
                     seletor_atual = (By.CSS_SELECTOR, fallback_css)
                     query_css = fallback_css
                 except:
@@ -909,7 +926,14 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
 
             wb.save(EXCEL_PATH)
             falhas_seguidas = 0
+            sem_itens_seguidos = 0
             log(f"[{idx_ev}/{total_eventos}] Evento {evento} finalizado.")
+
+        if sem_itens:
+            log(f"Fase 2: {len(sem_itens)} evento(s) sem itens, nao gravados: {', '.join(sem_itens[:50])}")
+            if not any(linha_detalhada(r) for r in ws.iter_rows(min_row=2, values_only=True)):
+                # Nenhum evento lido: pode ser mudanca de layout do Coupa. Nao terminar como "ok" vazio.
+                raise RuntimeError(f"nenhum evento pode ser lido ({len(sem_itens)} sem itens)")
 
         log("--- FASE 3: Ordenando planilha e salvando no banco ---")
         linhas_finais = None
@@ -918,6 +942,12 @@ def executar_robo_selenium(data_usuario: str, filename: str, conta_id: str, pula
             wb = load_workbook(EXCEL_PATH)
             ws = wb["Eventos"]
             rows = list(ws.iter_rows(min_row=2, values_only=True))
+            # Linha so com o numero do evento nao vai para a planilha nem para o banco: gravada, o evento
+            # seria tratado como "ja capturado" e nunca mais seria lido.
+            incompletas = sum(1 for r in rows if not linha_detalhada(r))
+            if incompletas:
+                log(f"Fase 3: {incompletas} linha(s) sem detalhe ficaram de fora da planilha e do banco.")
+                rows = [r for r in rows if linha_detalhada(r)]
 
             descricoes = [r[4] if len(r) > 4 else '' for r in rows]
             log(f"--- Extraindo marcas via OpenRouter para {len(descricoes)} item(ns) ---")
