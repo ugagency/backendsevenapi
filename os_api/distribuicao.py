@@ -48,7 +48,8 @@ GRUPO_SQL = """coalesce(nullif(upper(regexp_replace(trim(p.fabricante), '\\s+', 
 
 
 def distribuir_por_marca(conn, pessoas, dia, por=None, contas_visiveis=None, conta=None, aba=None, redistribuir=False):
-    """No mesmo dia, todos os itens da mesma marca vao para a mesma pessoa. Uma marca nova no dia vai para quem tem
+    """O evento inteiro vai para uma pessoa so (a Seven cota a cotacao completa). A marca do evento e a que tem mais
+    itens nele; no mesmo dia, os eventos da mesma marca vao para a mesma pessoa. Uma marca nova no dia vai para quem tem
     menos itens hoje, evitando quem ficou com ela ontem (para a marca rodar entre a equipe). Respeita as filiais."""
     cond = ["i.andamento = 'a_cotar'", "(i.prazo is null or i.prazo >= %s)"]
     par = [dia]
@@ -60,12 +61,33 @@ def distribuir_por_marca(conn, pessoas, dia, por=None, contas_visiveis=None, con
         cond.append("%s = any(i.contas)"); par.append(conta)
     if aba:
         cond.append("i.aba = %s"); par.append(aba)
-    itens = lista(conn, f"""select i.id, i.contas, {GRUPO_SQL} grupo from itens i join produtos p on p.id = i.produto_id
+    itens = lista(conn, f"""select i.id, i.contas, i.numero_evento, {GRUPO_SQL} grupo from itens i join produtos p on p.id = i.produto_id
                             where {' and '.join(cond)} order by i.prazo nulls last, i.id""", par)
-    grupos = {}
+    eventos = {}
     for it in itens:
-        grupos.setdefault(it["grupo"], []).append(it)
+        eventos.setdefault(it["numero_evento"], []).append(it)
     ids_pessoas = {p["user_id"] for p in pessoas}
+    acesso = {p["user_id"]: set(p["contas"]) for p in pessoas}
+    nomes = {p["user_id"]: p["nome"] for p in pessoas}
+
+    def marca_do_evento(its):
+        cont = {}
+        for it in its:
+            if not it["grupo"].startswith("evento:"):
+                cont[it["grupo"]] = cont.get(it["grupo"], 0) + 1
+        return min(cont, key=lambda g: (-cont[g], g)) if cont else its[0]["grupo"]
+
+    # item novo de um evento que ja esta com alguem fica com essa pessoa (o evento nao se divide)
+    dono_evento = {}
+    if eventos and not redistribuir:
+        for r in lista(conn, """select numero_evento, responsavel_id::text user_id, count(*) n from itens
+                                where numero_evento = any(%s) and responsavel_id is not null
+                                  and andamento in ('a_cotar', 'em_cotacao', 'enviada')
+                                group by 1, 2 order by 1, 3 desc""", (list(eventos),)):
+            dono_evento.setdefault(r["numero_evento"], r["user_id"])
+    grupos = {}
+    for ev, its in eventos.items():
+        grupos.setdefault(marca_do_evento(its), []).append(ev)
     if redistribuir and grupos:
         conn.execute("delete from distribuicao_grupo_dia where dia = %s and grupo = any(%s)", (dia, list(grupos)))
     dono_hoje = {r["grupo"]: r["user_id"] for r in lista(conn, "select grupo, user_id::text user_id from distribuicao_grupo_dia where dia = %s", (dia,))}
@@ -74,47 +96,58 @@ def distribuir_por_marca(conn, pessoas, dia, por=None, contas_visiveis=None, con
     for r in lista(conn, "select user_id::text user_id, sum(itens) n from distribuicao_grupo_dia where dia = %s group by 1", (dia,)):
         if r["user_id"] in carga:
             carga[r["user_id"]] = int(r["n"])
-    acesso = {p["user_id"]: set(p["contas"]) for p in pessoas}
-    nomes = {p["user_id"]: p["nome"] for p in pessoas}
     por_pessoa = {p["user_id"]: [] for p in pessoas}
     sem_ninguem, marcas_novas = 0, 0
 
+    def atende(uid, its):
+        return all(set(it["contas"]) & acesso[uid] for it in its)
+
     def escolher(its, ontem):
-        aptos = [uid for uid in carga if all(set(it["contas"]) & acesso[uid] for it in its)]
+        aptos = [uid for uid in carga if atende(uid, its)]
         if not aptos:
             aptos = [uid for uid in carga if any(set(it["contas"]) & acesso[uid] for it in its)]
         # quem ficou com a marca ontem so leva de novo se os outros ja estiverem bem mais cheios hoje
         return min(aptos, key=lambda uid: (carga[uid] + (len(its) if uid == ontem else 0), nomes[uid])) if aptos else None
 
-    # marcas que ja tem dono hoje primeiro; as novas, da maior para a menor, para equilibrar melhor
-    ordem = sorted(grupos, key=lambda g: (g not in dono_hoje or dono_hoje[g] not in ids_pessoas, -len(grupos[g]), g))
-    for g in ordem:
-        its = grupos[g]
-        dono = dono_hoje.get(g) if dono_hoje.get(g) in ids_pessoas else None
-        if not dono:
-            dono = escolher(its, dono_ontem.get(g))
-            if dono:
-                marcas_novas += 1
-        if not dono:
-            sem_ninguem += len(its)
-            continue
-        meus = [it for it in its if set(it["contas"]) & acesso[dono]]
+    def entregar(uid, its, g):
+        meus = [it for it in its if set(it["contas"]) & acesso[uid]]
+        nonlocal sem_ninguem
         for it in its:
             if it in meus:
                 continue
-            outro = escolher([it], None)  # item de filial que o dono nao atende
+            outro = escolher([it], None)  # item de filial que a pessoa nao atende
             if outro:
                 por_pessoa[outro].append(it["id"]); carga[outro] += 1
             else:
                 sem_ninguem += 1
         if meus:
-            por_pessoa[dono].extend(it["id"] for it in meus)
-            carga[dono] += len(meus)
+            por_pessoa[uid].extend(it["id"] for it in meus)
+            carga[uid] += len(meus)
             conn.execute("""insert into distribuicao_grupo_dia (dia, grupo, user_id, itens) values (%s, %s, %s, %s)
                             on conflict (dia, grupo) do update set user_id = excluded.user_id,
                               itens = case when distribuicao_grupo_dia.user_id = excluded.user_id
                                            then distribuicao_grupo_dia.itens + excluded.itens else excluded.itens end""",
-                         (dia, g, dono, len(meus)))
+                         (dia, g, uid, len(meus)))
+
+    total = lambda g: sum(len(eventos[ev]) for ev in grupos[g])
+    # marcas que ja tem dono hoje primeiro; as novas, da maior para a menor, para equilibrar melhor
+    ordem = sorted(grupos, key=lambda g: (g not in dono_hoje or dono_hoje[g] not in ids_pessoas, -total(g), g))
+    for g in ordem:
+        dono = dono_hoje.get(g) if dono_hoje.get(g) in ids_pessoas else None
+        for ev in grupos[g]:
+            its = eventos[ev]
+            anterior = dono_evento.get(ev)
+            if anterior in ids_pessoas and atende(anterior, its):
+                entregar(anterior, its, g)
+                continue
+            if not dono:
+                dono = escolher([it for e in grupos[g] for it in eventos[e]], dono_ontem.get(g))
+                if dono:
+                    marcas_novas += 1
+            if not dono:
+                sem_ninguem += len(its)
+                continue
+            entregar(dono if atende(dono, its) else (escolher(its, None) or dono), its, g)
     for uid, ids in por_pessoa.items():
         if ids:
             conn.execute("""update itens set responsavel_id = %s, distribuido_em = now(), distribuido_por = %s, atualizado_em = now()

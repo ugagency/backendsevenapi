@@ -399,6 +399,42 @@ def test_divisao_por_marca_e_por_dia(como, monkeypatch):
 
 
 @integ
+def test_divisao_mantem_o_evento_inteiro(como, monkeypatch):
+    """O evento vai inteiro para uma pessoa, pela marca com mais itens nele; item que chega depois segue quem ja tem o evento."""
+    su = URL.replace("os_app@", "postgres@")
+    with psycopg.connect(su, autocommit=True) as conn:
+        q = lambda s, *a: conn.execute(s, a)
+        contas = q("select contas from os_homolog.itens where numero_evento = 'T1001' limit 1").fetchone()[0]
+        pid = lambda nome, fab: q("insert into os_homolog.produtos (nome, fabricante, nivel, assinatura) values (%s, %s, 'provavel', %s) "
+                                  "on conflict (assinatura) do update set fabricante = excluded.fabricante returning id", nome, fab, 'teste-ev-' + nome).fetchone()[0]
+        novo = lambda ev, p: q("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, quantidade_total, unidade)
+                                  values (%s, %s, %s, current_date + 5, 1, 'PC') returning id""", p, ev, contas).fetchone()[0]
+        mistos = [novo("E500", pid("EV A1", "SKF EV")), novo("E500", pid("EV A2", "SKF EV")), novo("E500", pid("EV B1", "NSK EV")),
+                  novo("E500", pid("EV C1", None))]
+        so_nsk = novo("E501", pid("EV B2", "NSK EV"))
+        q("delete from os_homolog.distribuicao_grupo_dia")
+    adm = como("admin")
+    eq = [p for p in adm.get("/os/equipe").json()["equipe"] if set(p["contas"]) & set(contas)][:2]
+    assert len(eq) == 2
+    assert adm.post("/os/fila/distribuir-automatico", json={"user_ids": [p["user_id"] for p in eq], "redistribuir": True}).status_code == 200
+    dono = lambda iid: psycopg.connect(su).execute("select responsavel_id::text from os_homolog.itens where id = %s", (iid,)).fetchone()[0]
+    assert len({dono(i) for i in mistos}) == 1 and dono(mistos[0]) is not None  # o evento nao se divide
+    dia = adm.get("/os/fila/equipe-do-dia").json()
+    dono_skf = next(p for p in dia["pessoas"] if "SKF EV" in p["marcas"])
+    assert dono_skf["user_id"] == dono(mistos[0])  # a marca do evento e a que tem mais itens nele
+    assert all("NSK EV" not in p["marcas"] or p["user_id"] == dono(so_nsk) for p in dia["pessoas"])
+    with psycopg.connect(su, autocommit=True) as conn:
+        extra = conn.execute("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, quantidade_total, unidade)
+                                select produto_id, 'E500', contas, prazo, 2, 'PC' from os_homolog.itens where id = %s
+                                on conflict do nothing returning id""", (so_nsk,)).fetchone()
+    if extra:
+        monkeypatch.setenv("OS_TAREFAS_TOKEN", "tk")
+        adm.post("/os/tarefas/distribuir", headers={"X-Tarefa-Token": "tk"})
+        assert dono(extra[0]) == dono(mistos[0])  # item novo de NSK, mas o evento ja e de quem tem a SKF
+    adm.delete("/os/fila/equipe-do-dia")
+
+
+@integ
 def test_cotada_sem_pedido_e_taxa_de_vitoria(como):
     """O Coupa so avisa ganho: cotada sem pedido N dias depois do encerramento conta como nao ganha; ganho pode ser desfeito."""
     su = URL.replace("os_app@", "postgres@")
