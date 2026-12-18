@@ -109,7 +109,8 @@ def _linha_fila(u, r, lancamento=False):
              produto={"id": r["produto_id"], "nome": r["nome"], "fabricante": r["fabricante"], "referencia": r["referencia"],
                       "nivel": r["nivel"], "codigos": r.get("codigos") or []},
              fornecedores=r.get("fornecedores", 0), declinios=r.get("declinios", 0), responsavel=r.get("responsavel"),
-             expirado=bool(r.get("expirado")), sem_pedido=bool(r.get("sem_pedido")))
+             expirado=bool(r.get("expirado")), sem_pedido=bool(r.get("sem_pedido")),
+             itens_no_evento=int(r.get("itens_no_evento") or 1))
     d["responsavel_id"] = str(r["responsavel_id"]) if r.get("responsavel_id") else None
     if pode(u, "valor_aberto.ver"):
         d["valor_estimado"] = num(r["valor_estimado"])
@@ -127,7 +128,8 @@ ENRIQUECE = """
     (select array_agg(pc.codigo order by pc.codigo) from produto_codigos pc where pc.produto_id = f.produto_id) codigos,
     (select count(*) from produto_fornecedores pf where pf.produto_id = f.produto_id) fornecedores,
     (select count(*) from declinados d where d.produto_id = f.produto_id) declinios,
-    (select coalesce(nullif(us.nome, ''), us.email) from usuarios us where us.user_id = f.responsavel_id) responsavel
+    (select coalesce(nullif(us.nome, ''), us.email) from usuarios us where us.user_id = f.responsavel_id) responsavel,
+    (select count(*) from itens e where e.numero_evento = f.numero_evento and e.contas && f.contas) itens_no_evento
   from f
 """
 
@@ -209,14 +211,14 @@ def rotas_fila() -> APIRouter:
                     depois={"linhas": len(rows), "filtros": {"aba": aba, "busca": busca, "uf": uf, "prefixo": prefixo,
                                                              "conta": conta, "andamento": andamento, "situacao": situacao}})
         wb = Workbook(); ws = wb.active; ws.title = "Fila"
-        cab = ["Evento", "Codigos", "Item", "Fabricante", "Referencia", "Identificacao", "UF", "Quantidade", "Unidade",
+        cab = ["Evento", "Itens no evento", "Codigos", "Item", "Fabricante", "Referencia", "Identificacao", "UF", "Quantidade", "Unidade",
                "Encerramento", "Aba", "Andamento", "Filiais", "Ocorrencias", "Fornecedores", "Declinios"]
         com_valor = pode(u, "valor_aberto.ver")
         if com_valor:
             cab.append("Valor estimado")
         ws.append(cab)
         for x in rows:
-            linha = [x["numero_evento"], ", ".join(x["codigos"] or []), x["nome"], x["fabricante"], x["referencia"], x["nivel"],
+            linha = [x["numero_evento"], int(x.get("itens_no_evento") or 1), ", ".join(x["codigos"] or []), x["nome"], x["fabricante"], x["referencia"], x["nivel"],
                      x["uf"], num(x["quantidade_total"]), x["unidade"], x["prazo"], x["aba"], x["andamento"],
                      ", ".join(nomes.get(c, str(c)) for c in x["contas"]), x["ocorrencias"], x["fornecedores"], x["declinios"]]
             if com_valor:

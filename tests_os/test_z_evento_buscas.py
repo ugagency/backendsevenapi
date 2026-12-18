@@ -419,6 +419,8 @@ def test_divisao_mantem_o_evento_inteiro(como, monkeypatch):
     assert adm.post("/os/fila/distribuir-automatico", json={"user_ids": [p["user_id"] for p in eq], "redistribuir": True}).status_code == 200
     dono = lambda iid: psycopg.connect(su).execute("select responsavel_id::text from os_homolog.itens where id = %s", (iid,)).fetchone()[0]
     assert len({dono(i) for i in mistos}) == 1 and dono(mistos[0]) is not None  # o evento nao se divide
+    na_fila = [x for x in adm.get("/os/fila", params={"busca": "E500"}).json()["itens"] if x["numero_evento"] == "E500"]
+    assert na_fila and all(x["itens_no_evento"] == 4 for x in na_fila)  # cada item mostra o tamanho do evento
     dia = adm.get("/os/fila/equipe-do-dia").json()
     dono_skf = next(p for p in dia["pessoas"] if "SKF EV" in p["marcas"])
     assert dono_skf["user_id"] == dono(mistos[0])  # a marca do evento e a que tem mais itens nele
