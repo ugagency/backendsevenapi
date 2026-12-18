@@ -288,7 +288,7 @@ def test_10b_agente_le_pela_ferramenta_com_o_perfil(como, monkeypatch):
     assert not ({"Compra (un.)", "IPI %", "Frete", "Margem %"} & set(visto["dados"]["colunas"])) and "aviso" in visto["dados"]
 
 def test_11_captura_planilha_e_sincronizacao(como):
-    c = como("cotacao")
+    c = como("admin")
     d = c.get("/os/captura/dias").json()
     assert d["ultima_captura"] and d["dias"]
     dia = d["dias"][0]["dia"]
@@ -307,6 +307,27 @@ def test_11_captura_planilha_e_sincronizacao(como):
     assert c.post("/os/captura/rodar", json={}).status_code == 503
 
 
+def test_11a_planilha_do_cotador_so_tem_os_eventos_dele(como, ids):
+    su = URL.replace("os_app@", "postgres@")
+    c = como("cotacao")
+    dia = c.get("/os/captura/dias").json()["dias"][0]["dia"]
+    with psycopg.connect(su, autocommit=True) as conn:
+        antes = conn.execute("select id, responsavel_id from os_homolog.itens").fetchall()
+        conn.execute("update os_homolog.itens set responsavel_id = case when numero_evento = 'T1001' then %s::uuid else null end", (ids["cotacao"],))
+    try:
+        ws = load_workbook(io.BytesIO(c.get("/os/captura/planilha", params={"data": dia}).content)).active
+        assert {row[0].value for row in ws.iter_rows(min_row=2)} == {"T1001"}
+        tudo = load_workbook(io.BytesIO(como("admin").get("/os/captura/planilha", params={"data": dia}).content)).active
+        assert len({row[0].value for row in tudo.iter_rows(min_row=2)}) > 1  # o administrador continua vendo tudo
+        with psycopg.connect(su, autocommit=True) as conn:
+            conn.execute("update os_homolog.itens set responsavel_id = null")
+        assert como("cotacao").get("/os/captura/planilha", params={"data": dia}).status_code == 404
+    finally:
+        with psycopg.connect(su, autocommit=True) as conn:
+            for iid, rid in antes:
+                conn.execute("update os_homolog.itens set responsavel_id = %s where id = %s", (rid, iid))
+
+
 def test_11b_captura_mostra_o_dia_escolhido_e_nao_o_dia_da_gravacao(como):
     """O robo grava em outro dia (capturado_em), mas a tela mostra o dia pedido para a captura (data_inicio)."""
     adm = URL.replace("os_app@", "postgres@")
@@ -315,7 +336,7 @@ def test_11b_captura_mostra_o_dia_escolhido_e_nao_o_dia_da_gravacao(como):
         conn.execute("update os_homolog.linhas_evento set data_inicio = date '2026-11-20' where id = %s", (alvo,))
         conn.commit()
     try:
-        c = como("cotacao")
+        c = como("admin")
         dias = [d["dia"] for d in c.get("/os/captura/dias").json()["dias"]]
         assert "2026-11-20" in dias
         assert c.get("/os/captura/planilha", params={"data": "2026-11-20", "conta": 1}).status_code == 200

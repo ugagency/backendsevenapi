@@ -68,6 +68,8 @@ def rotas_captura() -> APIRouter:
         """Planilha do dia montada do banco, no layout da planilha atual (9 colunas; 'Filiais' na unificada)."""
         from openpyxl import Workbook
         contas = [conta] if conta else list(u.contas)
+        # o cotador baixa so os eventos que foram divididos para ele (o evento vai inteiro para uma pessoa)
+        so_meus = u.perfil == "cotacao"
         if conta and conta not in u.contas:
             raise HTTPException(status_code=403, detail="Conta nao liberada para voce.")
         with db.conexao() as conn:
@@ -76,10 +78,13 @@ def rotas_captura() -> APIRouter:
                        l.conta_id, c.nome conta
                 from linhas_evento l join contas_portal c on c.id = l.conta_id
                 where l.conta_id = any(%s) and coalesce(l.data_inicio, (l.capturado_em at time zone 'America/Sao_Paulo')::date) = %s
-                order by l.numero_evento, l.codigo, l.numero_linha, l.conta_id""", (contas, data))
+                  and (not %s or exists (select 1 from itens i where i.numero_evento = l.numero_evento and i.responsavel_id = %s))
+                order by l.numero_evento, l.codigo, l.numero_linha, l.conta_id""", (contas, data, so_meus, u.id))
             if not rows:
-                raise HTTPException(status_code=404, detail="Sem captura nessa data para as contas escolhidas.")
-            auditar(conn, origem=origem(u), entidade="planilha", acao="exportar", user_id=u.id, depois={"data": data, "conta": conta, "linhas": len(rows)})
+                raise HTTPException(status_code=404, detail="Nenhum evento seu nessa data." if so_meus
+                                    else "Sem captura nessa data para as contas escolhidas.")
+            auditar(conn, origem=origem(u), entidade="planilha", acao="exportar", user_id=u.id,
+                    depois={"data": data, "conta": conta, "linhas": len(rows), "so_meus": so_meus})
         wb = Workbook(); ws = wb.active; ws.title = "Eventos"
         unificada = conta is None and len(contas) > 1
         ws.append(CABECALHO + (["Filiais"] if unificada else []))
@@ -96,7 +101,7 @@ def rotas_captura() -> APIRouter:
                      x["quantidade_texto"] or num(x["quantidade"]), x["unidade"], x["link_evento"], x["marca"] or "MARCA NAO ENCONTRADA"]
             ws.append(linha + ([filiais] if unificada else []))
         buf = io.BytesIO(); wb.save(buf); buf.seek(0)
-        nome = f"eventos_{'todas_' if unificada else ''}{data}.xlsx"
+        nome = f"eventos_{'meus_' if so_meus else ''}{'todas_' if unificada else ''}{data}.xlsx"
         return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                  headers={"Content-Disposition": f'attachment; filename="{nome}"'})
 
