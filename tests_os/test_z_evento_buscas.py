@@ -624,3 +624,17 @@ def test_fila_agrupada_por_evento(como):
             assert i["numero_evento"] not in vistos  # cada evento aparece num bloco so
             vistos.add(i["numero_evento"]); anterior = i["numero_evento"]
     assert len(vistos) > 1
+
+
+@integ
+def test_fornecedores_com_contato_e_ordem(como):
+    c = como("admin")
+    todos = c.get("/os/fornecedores").json()["fornecedores"]
+    com = c.get("/os/fornecedores", params={"com_contato": True}).json()["fornecedores"]
+    assert len(com) <= len(todos)
+    assert all(f["email"] or f["telefone"] or f["vendedor_email"] or f["vendedor_telefone"] for f in com)
+    for ordem in ("nome", "cidade", "produtos", "ganhas", "contatos"):
+        r = c.get("/os/fornecedores", params={"ordem": ordem, "desc": True})
+        assert r.status_code == 200, ordem
+    prod = [f["produtos"] for f in c.get("/os/fornecedores", params={"ordem": "produtos", "desc": True}).json()["fornecedores"]]
+    assert prod == sorted(prod, reverse=True)

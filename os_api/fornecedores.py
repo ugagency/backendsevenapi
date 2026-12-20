@@ -192,13 +192,25 @@ def registrar_solicitacao(conn, u, itens, f, assunto, texto, contato_id=None):
     return sids, enviar
 
 
+ORDEM_FORNECEDORES = {"nome": "upper(f.nome)", "cidade": "upper(f.cidade)", "produtos": "produtos", "ganhas": "ganhas",
+                      "contatos": "contatos"}
+
+
 def rotas_fornecedores() -> APIRouter:
     r = APIRouter(prefix="/os")
 
     @r.get("/fornecedores")
     def listar(busca: Optional[str] = None, marca: Optional[str] = None, inativos: bool = False,
+               com_contato: bool = False, ordem: str = "nome", desc: bool = False,
                u: UsuarioOS = Depends(exigir("fila.ver"))):
         cond, par = ["true"], []
+        if com_contato:
+            # quem tem vendedor ativo ou e-mail/telefone no cadastro: da para pedir cotacao
+            cond.append("""(nullif(trim(f.email), '') is not null or nullif(trim(f.telefone), '') is not null
+                           or exists (select 1 from fornecedor_contatos fc where fc.fornecedor_id = f.id and fc.ativo
+                                      and (nullif(trim(fc.email), '') is not null or nullif(trim(fc.telefone), '') is not null)))""")
+        coluna = ORDEM_FORNECEDORES.get(ordem, ORDEM_FORNECEDORES["nome"])
+        direcao = "desc nulls last" if desc else "asc nulls last"
         if not inativos:
             cond.append("f.ativo")
         if busca and busca.strip():
@@ -219,7 +231,7 @@ def rotas_fornecedores() -> APIRouter:
                 from fornecedores f
                 left join lateral (select fc.nome, fc.email, fc.telefone from fornecedor_contatos fc
                                    where fc.fornecedor_id = f.id and fc.ativo order by fc.principal desc, fc.id limit 1) pc on true
-                where {' and '.join(cond)} order by f.nome limit 500""", par)
+                where {' and '.join(cond)} order by {coluna} {direcao}, f.nome limit 500""", par)
             marcas = [m["nome"] for m in lista(conn, "select nome from marcas order by nome")]
         return {"fornecedores": rows, "marcas": marcas}
 
