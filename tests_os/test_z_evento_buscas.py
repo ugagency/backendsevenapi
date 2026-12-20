@@ -638,3 +638,28 @@ def test_fornecedores_com_contato_e_ordem(como):
         assert r.status_code == 200, ordem
     prod = [f["produtos"] for f in c.get("/os/fornecedores", params={"ordem": "produtos", "desc": True}).json()["fornecedores"]]
     assert prod == sorted(prod, reverse=True)
+
+
+@integ
+def test_pedido_em_lote_um_email_por_fornecedor(como, evento):
+    su = URL.replace("os_app@", "postgres@")
+    with psycopg.connect(su, autocommit=True) as conn:
+        contas = conn.execute("select contas from os_homolog.itens where numero_evento = 'T1001' limit 1").fetchone()[0]
+        outro = conn.execute("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, quantidade_total, unidade)
+                                values (%s, 'L700', %s, current_date + 6, 2, 'PC') returning id""", (evento["p1"], contas)).fetchone()[0]
+        p_sem = conn.execute("insert into os_homolog.produtos (nome, nivel, assinatura) values ('LOTE SEM', 'provavel', 'teste-lote-sem') returning id").fetchone()[0]
+        sem = conn.execute("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, quantidade_total, unidade)
+                              values (%s, 'L701', %s, current_date + 6, 1, 'PC') returning id""", (p_sem, contas)).fetchone()[0]
+        antes = conn.execute("select count(*) from os_homolog.solicitacoes_cotacao").fetchone()[0]
+    c = como("cotacao1")
+    ids = evento["itens"] + [outro, sem]
+    r = c.post("/os/lote/pedidos", json={"item_ids": ids}).json()
+    f = next(x for x in r["rascunhos"] if x["fornecedor_id"] == evento["f"])
+    assert sorted(f["item_ids"]) == sorted(evento["itens"] + [outro])  # dois eventos num e-mail so
+    assert [x["id"] for x in r["sem_fornecedor"]] == [sem]
+    assert r["registrados"] is None
+    r = c.post("/os/lote/pedidos", json={"item_ids": ids, "registrar": True, "fornecedor_ids": [evento["f"]]}).json()
+    assert r["registrados"] == [{"fornecedor_id": evento["f"], "ok": True, "enviado": False, "registros": 3}]
+    with psycopg.connect(su) as conn:
+        assert conn.execute("select count(*) from os_homolog.solicitacoes_cotacao").fetchone()[0] == antes + 3
+    assert c.post("/os/lote/pedidos", json={"item_ids": []}).status_code == 400

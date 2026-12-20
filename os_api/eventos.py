@@ -16,6 +16,12 @@ class VaiCotar(BaseModel):
     item_ids: List[int]
 
 
+class PedidoLote(BaseModel):
+    item_ids: List[int]
+    registrar: bool = False
+    fornecedor_ids: Optional[List[int]] = None  # ao registrar: so estes (padrao: todos os que tem e-mail)
+
+
 class SolicitacaoEvento(BaseModel):
     fornecedor_id: int
     contato_id: Optional[int] = None
@@ -134,5 +140,54 @@ def rotas_eventos() -> APIRouter:
                         antes={"andamento": it["andamento"]}, depois={"andamento": "enviada", "via": "vai_cotar"})
                 mudados.append(iid)
         return {"numero_evento": numero, "enviados": mudados, "ja_estavam": len(body.item_ids) - len(mudados)}
+
+    @r.post("/lote/pedidos")
+    def pedidos_em_lote(body: PedidoLote, u: UsuarioOS = Depends(exigir("fornecedor.vincular"))):
+        """Itens escolhidos na fila (de um ou varios eventos) viram um pedido por fornecedor vinculado,
+        cada um com todos os itens que aquele fornecedor atende. Sem registrar: so mostra os rascunhos."""
+        ids = list(dict.fromkeys(body.item_ids))
+        if not ids:
+            raise HTTPException(status_code=400, detail="Escolha ao menos um item.")
+        if len(ids) > 300:
+            raise HTTPException(status_code=400, detail="No maximo 300 itens por lote.")
+        with db.conexao() as conn:
+            itens = lista(conn, """select i.*, p.nome, p.descricao, p.fabricante, p.referencia from itens i join produtos p on p.id = i.produto_id
+                                   where i.id = any(%s) and i.contas && %s::bigint[] order by i.prazo nulls last, p.nome""", (ids, list(u.contas)))
+            if len(itens) != len(ids):
+                raise HTTPException(status_code=400, detail="Ha itens que nao existem ou nao estao no seu acesso.")
+            vinc = lista(conn, """select pf.produto_id, f.id, f.nome, f.email, f.contato from produto_fornecedores pf
+                                  join fornecedores f on f.id = pf.fornecedor_id and f.ativo
+                                  where pf.produto_id = any(%s) order by f.nome""", (list({i["produto_id"] for i in itens}),))
+            grupos = {}
+            for v in vinc:
+                g = grupos.setdefault(v["id"], {"f": {k: v[k] for k in ("id", "nome", "email", "contato")}, "itens": []})
+                g["itens"] += [i for i in itens if i["produto_id"] == v["produto_id"] and i not in g["itens"]]
+            rascunhos = []
+            for g in grupos.values():
+                f, contato_id, _ = destinatario(conn, g["f"])
+                par = [(i, {k: i[k] for k in ("nome", "descricao", "fabricante", "referencia")} | {"id": i["produto_id"]}) for i in g["itens"]]
+                assunto, texto = rascunho_email(par, f, u.nome or u.email)
+                rascunhos.append({"fornecedor_id": f["id"], "fornecedor": f["nome"], "para": (f.get("email") or "").strip() or None,
+                                  "contato_id": contato_id, "item_ids": [i["id"] for i, _ in par], "assunto": assunto, "texto": texto,
+                                  "_par": par, "_f": f})
+        com_f = {i for r_ in rascunhos for i in r_["item_ids"]}
+        sem = [{"id": i["id"], "nome": i["nome"], "numero_evento": i["numero_evento"]} for i in itens if i["id"] not in com_f]
+        rascunhos.sort(key=lambda x: (-len(x["item_ids"]), x["fornecedor"]))
+        resultado = []
+        if body.registrar:
+            alvo = set(body.fornecedor_ids) if body.fornecedor_ids is not None else {x["fornecedor_id"] for x in rascunhos if x["para"]}
+            for x in rascunhos:
+                if x["fornecedor_id"] not in alvo:
+                    continue
+                try:
+                    with db.conexao() as conn:  # um fornecedor por vez: se um falhar, os outros seguem
+                        sids, enviado = registrar_solicitacao(conn, u, x["_par"], x["_f"], x["assunto"], x["texto"], x["contato_id"])
+                    resultado.append({"fornecedor_id": x["fornecedor_id"], "ok": True, "enviado": enviado, "registros": len(sids)})
+                except HTTPException as e:
+                    resultado.append({"fornecedor_id": x["fornecedor_id"], "ok": False, "erro": e.detail})
+        for x in rascunhos:
+            x.pop("_par"); x.pop("_f")
+        return {"rascunhos": rascunhos, "sem_fornecedor": sem, "envio_direto": email_envio.configurado(),
+                "registrados": resultado if body.registrar else None}
 
     return r
