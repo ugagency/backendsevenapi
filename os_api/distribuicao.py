@@ -29,10 +29,15 @@ class DistribuirAuto(BaseModel):
 
 
 def _equipe(conn):
-    return lista(conn, """select u.user_id::text user_id, coalesce(nullif(u.nome, ''), u.email) nome, u.perfil,
+    return lista(conn, """select u.user_id::text user_id, coalesce(nullif(u.nome, ''), u.email) nome, u.perfil, u.nome_real,
                                  coalesce(array_agg(uc.conta_id) filter (where uc.conta_id is not null), '{}') contas
                           from usuarios u left join usuario_contas uc on uc.user_id = u.user_id
-                          where u.ativo and u.perfil = any(%s) group by 1, 2, 3 order by 2""", (list(PERFIS_QUE_COTAM),))
+                          where u.ativo and u.perfil = any(%s) group by 1, 2, 3, 4 order by 2""", (list(PERFIS_QUE_COTAM),))
+
+
+def ve_nome_real(u) -> bool:
+    """So o administrador ve quem e cada acesso (Portal1, Portal2...)."""
+    return u.perfil == "administrador"
 
 
 def hoje(conn):
@@ -200,6 +205,8 @@ def rotas_distribuicao() -> APIRouter:
         for p in pessoas:
             a = abertos.get(p["user_id"]) or {}
             p.update(abertos=a.get("abertos", 0), em_cotacao=a.get("em_cotacao", 0), contas=list(p["contas"]))
+            if not ve_nome_real(u):
+                p.pop("nome_real", None)
         return {"equipe": [p for p in pessoas if set(p["contas"]) & set(u.contas)]}
 
     @r.get("/listas/motivos-declinio")
@@ -270,6 +277,7 @@ def rotas_distribuicao() -> APIRouter:
             carga[g["user_id"]] = carga.get(g["user_id"], 0) + g["itens"]
         return {"dia": d.isoformat(), "ativa": bool(ativos),
                 "pessoas": [{"user_id": x, "nome": equipe.get(x, {}).get("nome", "?"), "itens_hoje": carga.get(x, 0),
+                             **({"nome_real": equipe.get(x, {}).get("nome_real")} if ve_nome_real(u) else {}),
                              "marcas": [nome_grupo(g["grupo"]) for g in grupos if g["user_id"] == x]} for x in ativos]}
 
     @r.delete("/fila/equipe-do-dia")

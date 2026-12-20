@@ -76,7 +76,8 @@ def calcular_painel(conn, u: UsuarioOS, dias: int, conta: Optional[int]):
                 "link": "/os?situacao=todos&andamento=declinada", "disponivel": bool(motivos),
                 "motivo": None if motivos else "Nenhum declínio no período."})
 
-    por_pessoa = lista(conn, f"""select coalesce(nullif(us.nome, ''), us.email, 'Sem responsável') pessoa,
+    real = "|| coalesce(' (' || nullif(us.nome_real, '') || ')', '')" if u.perfil == "administrador" else ""
+    por_pessoa = lista(conn, f"""select coalesce(nullif(us.nome, ''), us.email, 'Sem responsável') {real} pessoa,
                                     count(*) itens, count(*) filter (where i.andamento = 'em_cotacao') em_cotacao
                                  from itens i left join usuarios us on us.user_id = i.responsavel_id
                                  where {ab} group by 1 order by 2 desc""", p)

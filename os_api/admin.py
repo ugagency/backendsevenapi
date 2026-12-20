@@ -14,6 +14,7 @@ from .permissoes import PERFIS
 class NovoUsuario(BaseModel):
     email: str
     nome: str = ""
+    nome_real: str = ""
     perfil: str
     ativo: bool = False
     contas: List[int] = []
@@ -26,6 +27,7 @@ class NovoLink(BaseModel):
 
 class AlteraUsuario(BaseModel):
     nome: Optional[str] = None
+    nome_real: Optional[str] = None
     perfil: Optional[str] = None
     ativo: Optional[bool] = None
     contas: Optional[List[int]] = None
@@ -56,13 +58,14 @@ def _origem(u: UsuarioOS) -> str:
 
 SQL_USUARIO = (
     "select u.user_id::text, u.nome, u.email, u.perfil, u.ativo, "
-    "coalesce(array_agg(uc.conta_id order by uc.conta_id) filter (where uc.conta_id is not null), '{}') "
+    "coalesce(array_agg(uc.conta_id order by uc.conta_id) filter (where uc.conta_id is not null), '{}'), u.nome_real "
     "from usuarios u left join usuario_contas uc on uc.user_id = u.user_id "
 )
 
 
 def _linha_usuario(r):
-    return {"user_id": r[0], "nome": r[1] or "", "email": r[2] or "", "perfil": r[3], "ativo": r[4], "contas": list(r[5])}
+    return {"user_id": r[0], "nome": r[1] or "", "email": r[2] or "", "perfil": r[3], "ativo": r[4], "contas": list(r[5]),
+            "nome_real": r[6] or ""}
 
 
 def _usuario(conn, uid):
@@ -151,8 +154,8 @@ def rotas_admin() -> APIRouter:
                 raise HTTPException(status_code=409, detail="Essa pessoa ja esta cadastrada no Seven OS.")
             _checar_contas(conn, body.contas)
             conn.execute(
-                "insert into usuarios (user_id, nome, email, perfil, ativo, convidado_por) values (%s, %s, %s, %s, %s, %s)",
-                (uid, body.nome.strip(), email, body.perfil, body.ativo, u.id))
+                "insert into usuarios (user_id, nome, email, perfil, ativo, convidado_por, nome_real) values (%s, %s, %s, %s, %s, %s, %s)",
+                (uid, body.nome.strip(), email, body.perfil, body.ativo, u.id, body.nome_real.strip() or None))
             _gravar_contas(conn, uid, body.contas)
             depois = _usuario(conn, uid)
             mandou = bool(convite and (convite.get("link") or convite.get("enviado")))
@@ -205,8 +208,10 @@ def rotas_admin() -> APIRouter:
             if body.contas is not None:
                 _checar_contas(conn, body.contas)
             conn.execute(
-                "update usuarios set nome = coalesce(%s, nome), perfil = coalesce(%s, perfil), ativo = coalesce(%s, ativo) where user_id = %s",
-                (None if body.nome is None else body.nome.strip(), body.perfil, body.ativo, uid))
+                "update usuarios set nome = coalesce(%s, nome), perfil = coalesce(%s, perfil), ativo = coalesce(%s, ativo), "
+                "nome_real = case when %s then nullif(%s, '') else nome_real end where user_id = %s",
+                (None if body.nome is None else body.nome.strip(), body.perfil, body.ativo,
+                 body.nome_real is not None, (body.nome_real or "").strip(), uid))
             if body.contas is not None:
                 _gravar_contas(conn, uid, body.contas)
             depois = _usuario(conn, uid)

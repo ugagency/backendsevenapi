@@ -613,3 +613,17 @@ def test_vai_cotar_marca_os_itens_do_evento_como_enviados(como):
     assert c.post("/os/eventos/E600/vai-cotar", json={"item_ids": [a]}).json()["ja_estavam"] == 1
     with psycopg.connect(su) as conn:
         assert conn.execute("select responsavel_id is not null from os_homolog.itens where id = %s", (a,)).fetchone()[0]
+
+
+@integ
+def test_nome_real_so_o_administrador_ve(como, ids):
+    adm = como("admin")
+    r = adm.patch(f"/os/admin/usuarios/{ids['cotacao']}", json={"nome_real": "Joao Vitor"})
+    assert r.status_code == 200 and r.json()["nome_real"] == "Joao Vitor"
+    eq = {p["user_id"]: p for p in adm.get("/os/equipe").json()["equipe"]}
+    assert eq[ids["cotacao"]]["nome_real"] == "Joao Vitor"
+    eq = {p["user_id"]: p for p in como("cotacao").get("/os/equipe").json()["equipe"]}
+    assert "nome_real" not in eq[ids["cotacao"]]
+    adm = como("admin")
+    assert adm.patch(f"/os/admin/usuarios/{ids['cotacao']}", json={"nome": "Portal1"}).json()["nome_real"] == "Joao Vitor"
+    assert adm.patch(f"/os/admin/usuarios/{ids['cotacao']}", json={"nome_real": ""}).json()["nome_real"] == ""
