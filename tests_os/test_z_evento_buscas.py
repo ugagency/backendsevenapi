@@ -589,3 +589,27 @@ def test_desempenho_usa_historico_do_power_bi(como):
     # setembro de 2026 tem trabalho no OS nos dados de teste: vale o OS, nao o historico
     assert adm.get("/os/painel/desempenho", params={"mes": "2026-09"}).json()["pessoas_historico"] == []
     assert adm.get("/os/painel/desempenho", params={"pessoa": ["hist:" + "x" * 80]}).status_code == 400
+
+
+@integ
+def test_vai_cotar_marca_os_itens_do_evento_como_enviados(como):
+    """Ao abrir o Coupa, o cotador confirma que vai cotar: os itens marcados viram Enviada; o resto nao muda."""
+    su = URL.replace("os_app@", "postgres@")
+    with psycopg.connect(su, autocommit=True) as conn:
+        q = lambda s, *a: conn.execute(s, a)
+        contas = q("select contas from os_homolog.itens where numero_evento = 'T1001' limit 1").fetchone()[0]
+        pid = lambda nome: q("insert into os_homolog.produtos (nome, nivel, assinatura) values (%s, 'provavel', %s) "
+                             "on conflict (assinatura) do update set nome = excluded.nome returning id", nome, 'teste-vc-' + nome).fetchone()[0]
+        novo = lambda p: q("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, quantidade_total, unidade)
+                              values (%s, 'E600', %s, current_date + 5, 1, 'PC') returning id""", p, contas).fetchone()[0]
+        a, b = novo(pid("VC A")), novo(pid("VC B"))
+    c = como("cotacao")
+    assert c.post("/os/eventos/E600/vai-cotar", json={"item_ids": []}).status_code == 400
+    assert c.post("/os/eventos/E600/vai-cotar", json={"item_ids": [999999]}).status_code == 400
+    r = c.post("/os/eventos/E600/vai-cotar", json={"item_ids": [a]}).json()
+    assert r["enviados"] == [a]
+    ev = {i["id"]: i["andamento"] for i in c.get("/os/eventos/E600").json()["itens"]}
+    assert ev == {a: "enviada", b: "a_cotar"}
+    assert c.post("/os/eventos/E600/vai-cotar", json={"item_ids": [a]}).json()["ja_estavam"] == 1
+    with psycopg.connect(su) as conn:
+        assert conn.execute("select responsavel_id is not null from os_homolog.itens where id = %s", (a,)).fetchone()[0]

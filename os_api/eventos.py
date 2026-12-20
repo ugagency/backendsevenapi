@@ -6,9 +6,14 @@ from pydantic import BaseModel
 
 from . import db
 from .acesso import UsuarioOS, exigir
-from .comum import lista, num, um
+from .auditoria import auditar
+from .comum import lista, num, origem, um
 from . import email_envio
 from .fornecedores import destinatario, registrar_solicitacao, rascunho_email
+
+
+class VaiCotar(BaseModel):
+    item_ids: List[int]
 
 
 class SolicitacaoEvento(BaseModel):
@@ -102,5 +107,32 @@ def rotas_eventos() -> APIRouter:
             assunto, texto = (body.assunto or assunto).strip(), (body.texto or texto).strip()
             ids, enviado = registrar_solicitacao(conn, u, escolhidos, f, assunto, texto, contato_id)
         return {"ids": ids, "assunto": assunto, "texto": texto, "para": f["email"], "registrada": True, "enviado": enviado}
+
+    @r.post("/eventos/{numero}/vai-cotar")
+    def vai_cotar(numero: str, body: VaiCotar, u: UsuarioOS = Depends(exigir("cotacao.lancar"))):
+        """Pergunta feita ao abrir o evento no Coupa. Os itens confirmados passam a 'Enviada ao Coupa';
+        o que ficou desmarcado nao muda (so foi visto)."""
+        if not body.item_ids:
+            raise HTTPException(status_code=400, detail="Marque ao menos um item que vai cotar.")
+        with db.conexao() as conn:
+            itens = {i["id"]: i for i in _itens_do_evento(conn, u, numero)}
+            faltam = [x for x in body.item_ids if x not in itens]
+            if faltam:
+                raise HTTPException(status_code=400, detail="Ha itens que nao sao deste evento ou nao estao no seu acesso.")
+            mudados = []
+            for iid in dict.fromkeys(body.item_ids):
+                it = um(conn, "select id, andamento from itens where id = %s for update", (iid,))
+                if it["andamento"] not in ("a_cotar", "em_cotacao"):
+                    continue
+                conn.execute("""update itens set andamento = 'enviada', responsavel_id = coalesce(responsavel_id, %s),
+                                atualizado_em = now() where id = %s""", (u.id, iid))
+                conn.execute("""update cotacoes set situacao = 'enviada' where id = (
+                                  select id from cotacoes where item_id = %s and situacao = 'pronta' order by versao desc limit 1)""", (iid,))
+                conn.execute("insert into item_andamento (item_id, de, para, motivo, por) values (%s, %s, 'enviada', %s, %s)",
+                             (iid, it["andamento"], "Confirmado ao abrir o evento no Coupa", u.id))
+                auditar(conn, origem=origem(u), entidade="item", entidade_id=iid, acao="alterar", user_id=u.id,
+                        antes={"andamento": it["andamento"]}, depois={"andamento": "enviada", "via": "vai_cotar"})
+                mudados.append(iid)
+        return {"numero_evento": numero, "enviados": mudados, "ja_estavam": len(body.item_ids) - len(mudados)}
 
     return r
