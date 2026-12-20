@@ -613,3 +613,14 @@ def test_vai_cotar_marca_os_itens_do_evento_como_enviados(como):
     assert c.post("/os/eventos/E600/vai-cotar", json={"item_ids": [a]}).json()["ja_estavam"] == 1
     with psycopg.connect(su) as conn:
         assert conn.execute("select responsavel_id is not null from os_homolog.itens where id = %s", (a,)).fetchone()[0]
+
+
+@integ
+def test_fila_agrupada_por_evento(como):
+    itens = como("admin").get("/os/fila", params={"ordem": "evento", "situacao": "todos"}).json()["itens"]
+    vistos, anterior = set(), None
+    for i in itens:
+        if i["numero_evento"] != anterior:
+            assert i["numero_evento"] not in vistos  # cada evento aparece num bloco so
+            vistos.add(i["numero_evento"]); anterior = i["numero_evento"]
+    assert len(vistos) > 1

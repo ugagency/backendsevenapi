@@ -17,6 +17,8 @@ ORDENS = {
     "recorrencia": "f.ocorrencias desc, f.prazo asc nulls last, f.id",
     "valor": "f.valor_estimado desc nulls last, f.prazo asc nulls last, f.id",
     "recentes": "f.capturado_em desc nulls last, f.id desc",
+    # itens do mesmo evento juntos; os eventos pelo prazo mais curto
+    "evento": "min(f.prazo) over (partition by f.numero_evento) asc nulls last, f.numero_evento, f.prazo asc nulls last, f.id",
 }
 TRANSICOES = {
     "a_cotar": {"em_cotacao", "declinada"},
