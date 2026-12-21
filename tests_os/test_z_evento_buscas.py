@@ -674,3 +674,21 @@ def test_nome_real_so_o_administrador_ve(como, ids):
     adm = como("admin")
     assert adm.patch(f"/os/admin/usuarios/{ids['cotacao']}", json={"nome": "Portal1"}).json()["nome_real"] == "Joao Vitor"
     assert adm.patch(f"/os/admin/usuarios/{ids['cotacao']}", json={"nome_real": ""}).json()["nome_real"] == ""
+
+
+@integ
+def test_pedido_em_lote_com_todos_os_itens_e_fornecedor_extra(como, evento):
+    su = URL.replace("os_app@", "postgres@")
+    with psycopg.connect(su, autocommit=True) as conn:
+        contas = conn.execute("select contas from os_homolog.itens where numero_evento = 'T1001' limit 1").fetchone()[0]
+        p = conn.execute("insert into os_homolog.produtos (nome, nivel, assinatura) values ('LOTE TODOS', 'provavel', 'teste-lote-todos') returning id").fetchone()[0]
+        solto = conn.execute("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, quantidade_total, unidade)
+                                values (%s, 'L800', %s, current_date + 6, 1, 'PC') returning id""", (p, contas)).fetchone()[0]
+        extra = conn.execute("insert into os_homolog.fornecedores (nome, email) values ('FORNEC EXTRA LOTE', 'extra@x.com') returning id").fetchone()[0]
+    c = como("cotacao1")
+    ids = evento["itens"] + [solto]
+    r = c.post("/os/lote/pedidos", json={"item_ids": ids, "todos_itens": True}).json()
+    f = next(x for x in r["rascunhos"] if x["fornecedor_id"] == evento["f"])
+    assert sorted(f["item_ids"]) == sorted(ids) and r["sem_fornecedor"] == []
+    r = c.post("/os/lote/pedidos", json={"item_ids": [solto], "extra_fornecedor_ids": [extra]}).json()
+    assert [(x["fornecedor_id"], x["item_ids"]) for x in r["rascunhos"]] == [(extra, [solto])]

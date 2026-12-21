@@ -20,6 +20,8 @@ class PedidoLote(BaseModel):
     item_ids: List[int]
     registrar: bool = False
     fornecedor_ids: Optional[List[int]] = None  # ao registrar: so estes (padrao: todos os que tem e-mail)
+    todos_itens: bool = False  # cada fornecedor recebe todos os itens marcados, nao so os que ele atende
+    extra_fornecedor_ids: List[int] = []  # fornecedores escolhidos a mao, alem dos vinculados
 
 
 class SolicitacaoEvento(BaseModel):
@@ -162,6 +164,13 @@ def rotas_eventos() -> APIRouter:
             for v in vinc:
                 g = grupos.setdefault(v["id"], {"f": {k: v[k] for k in ("id", "nome", "email", "contato")}, "itens": []})
                 g["itens"] += [i for i in itens if i["produto_id"] == v["produto_id"] and i not in g["itens"]]
+            if body.extra_fornecedor_ids:
+                for f_ in lista(conn, "select id, nome, email, contato from fornecedores where id = any(%s) and ativo",
+                                (list(dict.fromkeys(body.extra_fornecedor_ids)),)):
+                    grupos.setdefault(f_["id"], {"f": dict(f_), "itens": []})["itens"] = list(itens)  # escolhido a mao: vai tudo
+            if body.todos_itens:
+                for g in grupos.values():
+                    g["itens"] = list(itens)
             rascunhos = []
             for g in grupos.values():
                 f, contato_id, _ = destinatario(conn, g["f"])
@@ -170,7 +179,7 @@ def rotas_eventos() -> APIRouter:
                 rascunhos.append({"fornecedor_id": f["id"], "fornecedor": f["nome"], "para": (f.get("email") or "").strip() or None,
                                   "contato_id": contato_id, "item_ids": [i["id"] for i, _ in par], "assunto": assunto, "texto": texto,
                                   "_par": par, "_f": f})
-        com_f = {i for r_ in rascunhos for i in r_["item_ids"]}
+        com_f = {i["id"] for i in itens} if body.todos_itens and rascunhos else {i for r_ in rascunhos for i in r_["item_ids"]}
         sem = [{"id": i["id"], "nome": i["nome"], "numero_evento": i["numero_evento"]} for i in itens if i["id"] not in com_f]
         rascunhos.sort(key=lambda x: (-len(x["item_ids"]), x["fornecedor"]))
         resultado = []
