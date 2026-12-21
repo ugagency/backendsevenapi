@@ -663,3 +663,14 @@ def test_pedido_em_lote_um_email_por_fornecedor(como, evento):
     with psycopg.connect(su) as conn:
         assert conn.execute("select count(*) from os_homolog.solicitacoes_cotacao").fetchone()[0] == antes + 3
     assert c.post("/os/lote/pedidos", json={"item_ids": []}).status_code == 400
+def test_nome_real_so_o_administrador_ve(como, ids):
+    adm = como("admin")
+    r = adm.patch(f"/os/admin/usuarios/{ids['cotacao']}", json={"nome_real": "Joao Vitor"})
+    assert r.status_code == 200 and r.json()["nome_real"] == "Joao Vitor"
+    eq = {p["user_id"]: p for p in adm.get("/os/equipe").json()["equipe"]}
+    assert eq[ids["cotacao"]]["nome_real"] == "Joao Vitor"
+    eq = {p["user_id"]: p for p in como("cotacao").get("/os/equipe").json()["equipe"]}
+    assert "nome_real" not in eq[ids["cotacao"]]
+    adm = como("admin")
+    assert adm.patch(f"/os/admin/usuarios/{ids['cotacao']}", json={"nome": "Portal1"}).json()["nome_real"] == "Joao Vitor"
+    assert adm.patch(f"/os/admin/usuarios/{ids['cotacao']}", json={"nome_real": ""}).json()["nome_real"] == ""
