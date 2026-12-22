@@ -87,6 +87,19 @@ def _metas_tv(v):
     return out
 
 
+def _destino_proposta(v):
+    import uuid
+    if v in (None, {}):
+        return {}
+    if not isinstance(v, dict) or set(v) != {"user_id"}:
+        raise ValueError('distribuicao.proposta_obrigatoria: use {"user_id": "<id da pessoa>"} ou vazio para desligar.')
+    try:
+        uuid.UUID(str(v["user_id"]))
+    except ValueError:
+        raise ValueError("distribuicao.proposta_obrigatoria: user_id invalido.")
+    return {"user_id": str(v["user_id"])}
+
+
 PARAMETROS = {
     "robo.agenda": _agenda,
     "alertas.divergencia_pct": _percentual,
@@ -94,6 +107,7 @@ PARAMETROS = {
     "listas.categorias": lambda v: _lista_texto(v, "listas.categorias"),
     "resultado.dias_sem_ganho": _dias_sem_ganho,
     "tv.metas": _metas_tv,
+    "distribuicao.proposta_obrigatoria": _destino_proposta,
 }
 
 

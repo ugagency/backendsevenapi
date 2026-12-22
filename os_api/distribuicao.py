@@ -52,6 +52,27 @@ def nome_grupo(g: str) -> str:
 GRUPO_SQL = """coalesce(nullif(upper(regexp_replace(trim(p.fabricante), '\\s+', ' ', 'g')), ''), 'evento:' || i.numero_evento)"""
 
 
+# Valores que o robo grava em public.eventos_coletados.proposta_obrigatoria quando o evento exige anexo de proposta.
+# to_jsonb evita erro se a coluna ainda nao existir no banco.
+PROPOSTAS_OBRIGATORIAS = ("Tecnica", "Comercial", "Tecnica e Comercial")
+
+
+def eventos_com_proposta(conn, numeros) -> set:
+    if not numeros:
+        return set()
+    return {r["numero_evento"] for r in lista(conn, """select distinct e.numero_evento from public.eventos_coletados e
+               where e.numero_evento = any(%s) and to_jsonb(e)->>'proposta_obrigatoria' = any(%s)""",
+                                              (list(numeros), list(PROPOSTAS_OBRIGATORIAS)))}
+
+
+def destino_proposta(conn):
+    """(user_id, nome) de quem recebe os eventos com proposta obrigatoria, ou None se nao configurado ou inativo."""
+    r = um(conn, """select u.user_id::text user_id, coalesce(nullif(u.nome, ''), u.email) nome from parametros p
+                    join usuarios u on u.user_id::text = p.valor->>'user_id' and u.ativo
+                    where p.chave = 'distribuicao.proposta_obrigatoria'""")
+    return (r["user_id"], r["nome"]) if r else None
+
+
 def distribuir_por_marca(conn, pessoas, dia, por=None, contas_visiveis=None, conta=None, aba=None, redistribuir=False):
     """O evento inteiro vai para uma pessoa so (a Seven cota a cotacao completa). A marca do evento e a que tem mais
     itens nele; no mesmo dia, os eventos da mesma marca vao para a mesma pessoa. Uma marca nova no dia vai para quem tem
@@ -71,6 +92,12 @@ def distribuir_por_marca(conn, pessoas, dia, por=None, contas_visiveis=None, con
     eventos = {}
     for it in itens:
         eventos.setdefault(it["numero_evento"], []).append(it)
+    # evento com proposta obrigatoria (tecnica e/ou comercial) vai inteiro para a pessoa definida em Parametros,
+    # fora da divisao entre a equipe
+    para_proposta, com_proposta = destino_proposta(conn), {}
+    if para_proposta and eventos:
+        marcados = eventos_com_proposta(conn, list(eventos))
+        com_proposta = {ev: eventos.pop(ev) for ev in marcados if ev in eventos}
     ids_pessoas = {p["user_id"] for p in pessoas}
     acesso = {p["user_id"]: set(p["contas"]) for p in pessoas}
     nomes = {p["user_id"]: p["nome"] for p in pessoas}
@@ -153,13 +180,17 @@ def distribuir_por_marca(conn, pessoas, dia, por=None, contas_visiveis=None, con
                 sem_ninguem += len(its)
                 continue
             entregar(dono if atende(dono, its) else (escolher(its, None) or dono), its, g)
+    if com_proposta:
+        uid, nome = para_proposta
+        por_pessoa.setdefault(uid, []).extend(it["id"] for its in com_proposta.values() for it in its)
+        nomes.setdefault(uid, nome)
     for uid, ids in por_pessoa.items():
         if ids:
             conn.execute("""update itens set responsavel_id = %s, distribuido_em = now(), distribuido_por = %s, atualizado_em = now()
                             where id = any(%s)""", (uid, por, ids))
     resumo = [{"nome": nomes[uid], "itens": len(ids)} for uid, ids in por_pessoa.items()]
     return {"distribuidos": sum(x["itens"] for x in resumo), "por_pessoa": resumo, "marcas_novas": marcas_novas,
-            "sem_pessoa_com_acesso": sem_ninguem}
+            "sem_pessoa_com_acesso": sem_ninguem, "eventos_proposta_obrigatoria": len(com_proposta)}
 
 
 def distribuir_novos(conn) -> dict:

@@ -6,6 +6,7 @@ from pydantic import BaseModel
 
 from . import db
 from .acesso import UsuarioOS, exigir
+from .distribuicao import PROPOSTAS_OBRIGATORIAS
 from .auditoria import auditar
 from .comum import lista, num, origem, um
 from . import email_envio
@@ -83,8 +84,13 @@ def rotas_eventos() -> APIRouter:
         for f in lista_f:
             f["pedidos"] = [{"item_id": k, "em": v} for k, v in f["pedidos"].items()]
         prazos = [i["prazo"] for i in itens if i["prazo"]]
+        with db.conexao() as conn:
+            prop = um(conn, """select string_agg(distinct v, ' e ') p from (select to_jsonb(e)->>'proposta_obrigatoria' v
+                               from public.eventos_coletados e where e.numero_evento = %s) s where v = any(%s)""",
+                      (numero, list(PROPOSTAS_OBRIGATORIAS)))
         return {
             "numero_evento": numero, "prazo": min(prazos) if prazos else None, "contas": contas,
+            "proposta_obrigatoria": (prop or {}).get("p"),
             "itens": [{"id": i["id"], "produto_id": i["produto_id"], "nome": i["nome"], "fabricante": i["fabricante"],
                        "referencia": i["referencia"], "quantidade": num(i["quantidade_total"]), "unidade": i["unidade"],
                        "uf": i["uf"], "prazo": i["prazo"], "andamento": i["andamento"], "aba": i["aba"],

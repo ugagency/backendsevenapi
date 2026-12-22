@@ -692,3 +692,33 @@ def test_pedido_em_lote_com_todos_os_itens_e_fornecedor_extra(como, evento):
     assert sorted(f["item_ids"]) == sorted(ids) and r["sem_fornecedor"] == []
     r = c.post("/os/lote/pedidos", json={"item_ids": [solto], "extra_fornecedor_ids": [extra]}).json()
     assert [(x["fornecedor_id"], x["item_ids"]) for x in r["rascunhos"]] == [(extra, [solto])]
+
+
+@integ
+def test_evento_com_proposta_obrigatoria_vai_para_a_pessoa_definida(como, ids):
+    su = URL.replace("os_app@", "postgres@")
+    with psycopg.connect(su, autocommit=True) as conn:
+        q = lambda s, *a: conn.execute(s, a)
+        q("alter table public.eventos_coletados add column if not exists proposta_obrigatoria text")
+        contas = q("select contas from os_homolog.itens where numero_evento = 'T1001' limit 1").fetchone()[0]
+        conta = q("select conta from public.eventos_coletados where numero_evento = 'T1001' limit 1").fetchone()[0]
+        q("insert into public.eventos_coletados (conta, numero_evento, titulo, proposta_obrigatoria) values (%s, 'E900', '1', 'Tecnica')", conta)
+        pid = lambda n: q("insert into os_homolog.produtos (nome, fabricante, nivel, assinatura) values (%s, 'WEG PROP', 'provavel', %s) "
+                          "on conflict (assinatura) do update set nome = excluded.nome returning id", n, 'teste-prop-' + n).fetchone()[0]
+        novo = lambda ev, p: q("""insert into os_homolog.itens (produto_id, numero_evento, contas, prazo, quantidade_total, unidade)
+                                  values (%s, %s, %s, current_date + 5, 1, 'PC') returning id""", p, ev, contas).fetchone()[0]
+        a, b, c_ = novo("E900", pid("PA")), novo("E900", pid("PB")), novo("E901", pid("PC"))
+    adm = como("admin")
+    assert adm.put("/os/admin/parametros/distribuicao.proposta_obrigatoria", json={"valor": {"user_id": "x"}}).status_code == 400
+    assert adm.put("/os/admin/parametros/distribuicao.proposta_obrigatoria", json={"valor": {"user_id": ids["admin"]}}).status_code == 200
+    eq = [p for p in adm.get("/os/equipe").json()["equipe"] if p["user_id"] != ids["admin"] and set(p["contas"]) & set(contas)][:2]
+    r = adm.post("/os/fila/distribuir-automatico", json={"user_ids": [p["user_id"] for p in eq], "redistribuir": True}).json()
+    assert r["eventos_proposta_obrigatoria"] >= 1
+    with psycopg.connect(su) as conn:
+        dono = lambda i: conn.execute("select responsavel_id::text from os_homolog.itens where id = %s", (i,)).fetchone()[0]
+        assert dono(a) == dono(b) == ids["admin"]
+        assert dono(c_) != ids["admin"]
+    assert adm.get("/os/eventos/E900").json()["proposta_obrigatoria"] == "Tecnica"
+    assert adm.get("/os/eventos/E901").json()["proposta_obrigatoria"] is None
+    adm.put("/os/admin/parametros/distribuicao.proposta_obrigatoria", json={"valor": {}})
+    adm.delete("/os/fila/equipe-do-dia")
